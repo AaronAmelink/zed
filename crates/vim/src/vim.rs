@@ -6,6 +6,7 @@ mod test;
 mod change_list;
 mod command;
 mod digraph;
+mod flash;
 mod helix;
 mod indent;
 mod insert;
@@ -992,6 +993,7 @@ impl Vim {
             normal::register(editor, cx);
             insert::register(editor, cx);
             helix::register(editor, cx);
+            flash::register(editor, cx);
             motion::register(editor, cx);
             command::register(editor, cx);
             replace::register(editor, cx);
@@ -1403,7 +1405,7 @@ impl Vim {
                     match operator {
                         // Vim jump labels are transient navigation, so keep the
                         // user's normal cursor shape while waiting for the label.
-                        Operator::HelixJump { .. } => cursor_shape.normal,
+                        Operator::HelixJump { .. } | Operator::Flash { .. } => cursor_shape.normal,
 
                         // Navigation operators -> Block cursor
                         Operator::FindForward { .. }
@@ -1508,6 +1510,11 @@ impl Vim {
                     mode = "literal".to_string();
                 } else {
                     mode = "waiting".to_string();
+                }
+                // Exposed so the keymap can route backspace to the flash
+                // pattern instead of the editor's own Backspace.
+                if matches!(active_operator, Operator::Flash { .. }) {
+                    operator_id = active_operator.id();
                 }
             } else if matches!(
                 active_operator,
@@ -1802,8 +1809,10 @@ impl Vim {
     }
 
     fn clear_operator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.active_operator(), Some(Operator::HelixJump { .. })) {
-            self.clear_helix_jump_ui(window, cx);
+        match self.active_operator() {
+            Some(Operator::HelixJump { .. }) => self.clear_helix_jump_ui(window, cx),
+            Some(Operator::Flash { .. }) => self.clear_flash_ui(cx),
+            _ => {}
         }
         Vim::take_count(cx);
         Vim::take_forced_motion(cx);
@@ -2121,6 +2130,15 @@ impl Vim {
             Some(operator @ Operator::HelixJump { .. }) => {
                 if let Some(input_char) = text.chars().next() {
                     self.handle_helix_jump_input(operator, input_char, window, cx);
+                }
+            }
+            Some(Operator::Flash { .. }) => {
+                for character in text.chars() {
+                    let input = match character {
+                        '\n' => flash::FlashInput::Accept,
+                        character => flash::FlashInput::Character(character),
+                    };
+                    self.handle_flash_input(input, window, cx);
                 }
             }
             Some(Operator::Replace) => match self.mode {

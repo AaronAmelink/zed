@@ -61,8 +61,9 @@ use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, PopoverMenu,
+    ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip,
+    WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -92,6 +93,7 @@ use crate::{
 
 const PROJECT_PANEL_KEY: &str = "ProjectPanel";
 const NEW_ENTRY_ID: ProjectEntryId = ProjectEntryId::MAX;
+const MAX_SHORT_SHA_LENGTH: usize = 8;
 
 struct VisibleEntriesForWorktree {
     worktree_id: WorktreeId,
@@ -735,6 +737,10 @@ impl ProjectPanel {
                     | GitStoreEvent::DiffBaseChanged(_)
                     | GitStoreEvent::RepositoryRemoved(_) => {
                         this.update_visible_entries(None, false, false, window, cx);
+                        cx.notify();
+                    }
+                    GitStoreEvent::ActiveRepositoryChanged(_)
+                    | GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::HeadChanged, true) => {
                         cx.notify();
                     }
                     _ => {}
@@ -7574,6 +7580,75 @@ fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -
     item_width
 }
 
+impl ProjectPanel {
+    fn render_branch_header(&self, cx: &App) -> Option<AnyElement> {
+        let repository = self.project.read(cx).active_repository(cx)?;
+        let (label, is_detached_head) = {
+            let repository = repository.read(cx);
+            match &repository.branch {
+                Some(branch) => (SharedString::from(branch.name().to_string()), false),
+                None => {
+                    let commit = repository.head_commit.as_ref()?;
+                    let short_sha = commit
+                        .sha
+                        .chars()
+                        .take(MAX_SHORT_SHA_LENGTH)
+                        .collect::<String>();
+                    (SharedString::from(short_sha), true)
+                }
+            }
+        };
+        let workspace = self.workspace.clone();
+        let tooltip_label = label.clone();
+
+        Some(
+            h_flex()
+                .w_full()
+                .px_1()
+                .py_0p5()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    PopoverMenu::new("project-panel-branch-menu")
+                        .menu(move |window, cx| {
+                            git_ui_core::build_branch_picker(
+                                workspace.clone(),
+                                Some(repository.clone()),
+                                window,
+                                cx,
+                            )
+                        })
+                        .trigger_with_tooltip(
+                            Button::new("project-panel-branch-trigger", label)
+                                .label_size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(true)
+                                .start_icon(
+                                    Icon::new(IconName::GitBranch)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
+                            move |_window, cx| {
+                                let meta = if is_detached_head {
+                                    format!("Detached HEAD: {tooltip_label}")
+                                } else {
+                                    format!("Currently Checked Out: {tooltip_label}")
+                                };
+                                Tooltip::with_meta(
+                                    "Branch & Stash",
+                                    Some(&zed_actions::git::Branch),
+                                    meta,
+                                    cx,
+                                )
+                            },
+                        )
+                        .anchor(gpui::Anchor::TopLeft),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for ProjectPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !cx.has_active_drag() {
@@ -7780,6 +7855,7 @@ impl Render for ProjectPanel {
                 .track_focus(&self.focus_handle(cx))
                 .child(
                     v_flex()
+                        .children(self.render_branch_header(cx))
                         .child(
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {

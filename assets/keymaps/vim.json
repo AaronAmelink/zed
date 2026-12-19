@@ -647,6 +647,12 @@
     },
   },
   {
+    "context": "Editor && vim_mode == waiting && vim_operator == flash",
+    "bindings": {
+      "backspace": "vim::FlashBackspace",
+    },
+  },
+  {
     "context": "Editor && vim_mode == waiting && (vim_operator == ys || vim_operator == cs)",
     "bindings": {
       "escape": "vim::SwitchToNormalMode",

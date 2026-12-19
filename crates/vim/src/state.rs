@@ -170,12 +170,23 @@ pub enum Operator {
         first_char: Option<char>,
         labels: Vec<HelixJumpLabel>,
     },
+    Flash {
+        backward: bool,
+        pattern: String,
+        labels: Vec<FlashLabel>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HelixJumpLabel {
     pub label: [char; 2],
     pub range: Range<Anchor>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlashLabel {
+    pub label: char,
+    pub target: Anchor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1116,6 +1127,7 @@ impl Operator {
             Operator::HelixNext { .. } => "helix_next",
             Operator::HelixPrevious { .. } => "helix_previous",
             Operator::HelixJump { .. } => "gw",
+            Operator::Flash { .. } => "flash",
             Operator::HelixSurroundAdd => "helix_ms",
             Operator::HelixSurroundReplace { .. } => "helix_mr",
             Operator::HelixSurroundDelete => "helix_md",
@@ -1144,6 +1156,9 @@ impl Operator {
             Operator::HelixNext { .. } => "]".to_string(),
             Operator::HelixPrevious { .. } => "[".to_string(),
             Operator::HelixJump { .. } => "gw".to_string(),
+            Operator::Flash {
+                backward, pattern, ..
+            } => format!("{}{pattern}", if *backward { "S" } else { "s" }),
             Operator::HelixSurroundAdd => "ms".to_string(),
             Operator::HelixSurroundReplace {
                 replaced_char: None,
@@ -1175,7 +1190,8 @@ impl Operator {
                 target: Some(_), ..
             }
             | Operator::DeleteSurrounds
-            | Operator::HelixJump { .. } => true,
+            | Operator::HelixJump { .. }
+            | Operator::Flash { .. } => true,
             Operator::Change
             | Operator::Delete
             | Operator::Yank
@@ -1247,7 +1263,8 @@ impl Operator {
             | Operator::RecordRegister
             | Operator::ReplayRegister
             | Operator::HelixMatch
-            | Operator::HelixJump { .. } => false,
+            | Operator::HelixJump { .. }
+            | Operator::Flash { .. } => false,
         }
     }
 }
