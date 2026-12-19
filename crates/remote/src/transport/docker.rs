@@ -229,12 +229,14 @@ impl DockerExecConnection {
             .remote_platform
             .context("No remote platform defined; cannot proceed.")?;
 
-        let version_str = match release_channel {
-            ReleaseChannel::Nightly => {
+        let bundled_server = super::bundled_server_binary(&remote_platform, release_channel, cx);
+        let version_str = match (release_channel, &bundled_server) {
+            (ReleaseChannel::Nightly, _) => {
                 let commit = commit.map(|s| s.full()).unwrap_or_default();
                 format!("{}-{}", version, commit)
             }
-            ReleaseChannel::Dev => "build".to_string(),
+            (ReleaseChannel::Dev, Some(bundled_server)) => bundled_server.version.clone(),
+            (ReleaseChannel::Dev, None) => "build".to_string(),
             _ => version.to_string(),
         };
         let binary_name = format!(
@@ -285,6 +287,28 @@ impl DockerExecConnection {
         }
 
         if binary_exists_on_server {
+            return Ok(dst_path.into());
+        }
+
+        if let Some(bundled_server) = bundled_server {
+            let tmp_path = paths::remote_server_dir_relative().join(
+                RelPath::from_unix_str(&format!(
+                    "{}-download-{}.gz",
+                    binary_name,
+                    std::process::id()
+                ))
+                .context("building upload path for bundled remote server")?,
+            );
+            self.upload_local_server_binary(
+                &bundled_server.path,
+                &tmp_path,
+                &remote_dir_for_server,
+                delegate,
+                cx,
+            )
+            .await?;
+            self.extract_server_binary(&dst_path, &tmp_path, &remote_dir_for_server, delegate, cx)
+                .await?;
             return Ok(dst_path.into());
         }
 

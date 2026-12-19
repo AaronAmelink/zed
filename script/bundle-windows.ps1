@@ -271,6 +271,12 @@ function DownloadConpty {
 }
 
 function CollectFiles {
+    # Remote servers for other platforms, which this build installs on remote hosts
+    # itself because zed.dev doesn't publish dev-channel servers.
+    if ($env:ZED_BUNDLED_REMOTE_SERVERS) {
+        New-Item -Path "$innoDir\remote_servers" -ItemType Directory -Force
+        Copy-Item -Path "$env:ZED_BUNDLED_REMOTE_SERVERS\*.gz" -Destination "$innoDir\remote_servers" -Force
+    }
     Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\zed.exe" -Force
     Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\zed" -Force
     Move-Item -Path "$innoDir\auto_update_helper.exe" -Destination "$innoDir\tools\auto_update_helper.exe" -Force

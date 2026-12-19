@@ -388,6 +388,12 @@ fi
 
 cp target/${target_triple}/${target_dir}/zed "${app_path}/Contents/MacOS/zed"
 cp target/${target_triple}/${target_dir}/cli "${app_path}/Contents/MacOS/cli"
+# Remote servers for other platforms, which this build installs on remote hosts
+# itself because zed.dev doesn't publish dev-channel servers.
+if [[ -n "${ZED_BUNDLED_REMOTE_SERVERS:-}" ]]; then
+    mkdir -p "${app_path}/Contents/Resources/remote_servers"
+    cp "${ZED_BUNDLED_REMOTE_SERVERS}"/*.gz "${app_path}/Contents/Resources/remote_servers/"
+fi
 sign_app_binaries
 
 sign_binary "target/$target_triple/release/remote-server"

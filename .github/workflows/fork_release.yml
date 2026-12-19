@@ -1,0 +1,163 @@
+# Release builds for this fork, started by hand from the Actions tab. Each
+# platform replaces its own rolling GitHub release, so building only one of them
+# leaves the other's last build in place.
+name: Fork release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_windows:
+        description: Build the Windows installer
+        type: boolean
+        default: true
+      build_mac:
+        description: Build the macOS (Apple Silicon) app
+        type: boolean
+        default: false
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  remote_server_linux:
+    if: github.repository_owner != 'zed-industries' && (inputs.build_windows || inputs.build_mac)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: remote-server-linux-x86_64
+      - name: Install build dependencies
+        run: ./script/linux
+      - name: Build remote server
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo --config .cargo/bundle-config.toml build --release \
+            --target x86_64-unknown-linux-musl --package remote_server
+          mkdir -p target/bundled-remote-servers
+          strip --strip-debug --discard-all \
+            target/x86_64-unknown-linux-musl/release/remote-server \
+            -o target/remote_server
+          gzip --best --stdout target/remote_server \
+            > target/bundled-remote-servers/zed-remote-server-linux-x86_64.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundled-remote-servers
+          path: target/bundled-remote-servers/*.gz
+          if-no-files-found: error
+
+  windows:
+    needs: remote_server_linux
+    if: inputs.build_windows
+    runs-on: windows-2022
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundled-remote-servers
+          path: target/bundled-remote-servers
+      # bundle-windows.ps1 expects the Community edition of Visual Studio, but
+      # hosted runners ship Enterprise.
+      - name: Point the Visual Studio path at Enterprise
+        run: |
+          $community = "C:\Program Files\Microsoft Visual Studio\2022\Community"
+          if (-not (Test-Path $community)) {
+            New-Item -ItemType Junction -Path $community -Target "C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
+          }
+      - name: Read version
+        run: |
+          $version = (Select-String -Path crates/zed/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Bundle
+        env:
+          ZED_BUNDLED_REMOTE_SERVERS: ${{ github.workspace }}\target\bundled-remote-servers
+        run: ./script/bundle-windows.ps1 -Architecture x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: target/Zed-x86_64.exe
+          if-no-files-found: error
+
+  mac:
+    needs: remote_server_linux
+    if: inputs.build_mac
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-aarch64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundled-remote-servers
+          path: target/bundled-remote-servers
+      - name: Bundle
+        env:
+          ZED_BUNDLED_REMOTE_SERVERS: ${{ github.workspace }}/target/bundled-remote-servers
+        run: ./script/bundle-mac aarch64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-dmg
+          path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+          if-no-files-found: error
+
+  publish_windows:
+    needs: [remote_server_linux, windows]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: latest-windows
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Replace the rolling Windows release
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "Windows build ($(echo "$GITHUB_SHA" | cut -c 1-7))" \
+            --notes "Built from ${GITHUB_SHA} on $(date -u +%Y-%m-%d). Unsigned, so SmartScreen warns on first run." \
+            artifacts/Zed-x86_64.exe artifacts/zed-remote-server-linux-x86_64.gz
+
+  publish_mac:
+    needs: [remote_server_linux, mac]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: latest-macos
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Replace the rolling macOS release
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "macOS build ($(echo "$GITHUB_SHA" | cut -c 1-7))" \
+            --notes "Built from ${GITHUB_SHA} on $(date -u +%Y-%m-%d). Ad-hoc signed: after installing, run xattr -dr com.apple.quarantine /Applications/Zed\ Dev.app" \
+            artifacts/Zed-aarch64.dmg artifacts/zed-remote-server-linux-x86_64.gz

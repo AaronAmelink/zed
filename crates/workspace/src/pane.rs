@@ -11,6 +11,7 @@ use crate::{
     },
     move_item,
     notifications::NotifyResultExt,
+    shared_tabs::SharedTabTarget,
     toolbar::Toolbar,
     workspace_settings::{AutosaveSetting, FocusFollowsMouse, TabBarSettings, WorkspaceSettings},
 };
@@ -421,6 +422,7 @@ pub struct Pane {
     can_toggle_zoom: bool,
     should_display_tab_bar: Rc<dyn Fn(&Window, &mut Context<Pane>) -> bool>,
     should_display_welcome_page: bool,
+    in_center_group: bool,
     render_tab_bar_buttons: Rc<
         dyn Fn(
             &mut Pane,
@@ -603,6 +605,7 @@ impl Pane {
             can_toggle_zoom: true,
             should_display_tab_bar: Rc::new(|_, cx| TabBarSettings::get_global(cx).show),
             should_display_welcome_page: false,
+            in_center_group: false,
             render_tab_bar_buttons: Rc::new(default_render_tab_bar_buttons),
             render_tab_bar: Rc::new(Self::render_tab_bar),
             show_tab_bar_buttons: TabBarSettings::get_global(cx).show_tab_bar_buttons,
@@ -828,6 +831,29 @@ impl Pane {
         F: 'static + Fn(&Window, &mut Context<Pane>) -> bool,
     {
         self.should_display_tab_bar = Rc::new(should_display_tab_bar);
+    }
+
+    pub fn set_in_center_group(&mut self, in_center_group: bool) {
+        self.in_center_group = in_center_group;
+    }
+
+    /// Whether the workspace's shared tab bar replaces this pane's own, so tab
+    /// switching goes through the workspace instead.
+    fn uses_shared_tab_bar(&self, cx: &App) -> bool {
+        self.in_center_group && TabBarSettings::get_global(cx).shared
+    }
+
+    fn activate_shared_tab(&self, target: SharedTabTarget, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        // The workspace updates this pane while switching, so it can't happen
+        // inside this pane's own update.
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.activate_shared_tab(target, window, cx)
+                })
+                .log_err();
+        });
     }
 
     pub fn set_should_display_welcome_page(&mut self, should_display_welcome_page: bool) {
@@ -1529,6 +1555,13 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.uses_shared_tab_bar(cx) {
+            let target = SharedTabTarget::Previous {
+                wrap_around: action.wrap_around,
+            };
+            self.activate_shared_tab(target, window, cx);
+            return;
+        }
         let mut index = self.active_item_index;
         if index > 0 {
             index -= 1;
@@ -1544,6 +1577,13 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.uses_shared_tab_bar(cx) {
+            let target = SharedTabTarget::Next {
+                wrap_around: action.wrap_around,
+            };
+            self.activate_shared_tab(target, window, cx);
+            return;
+        }
         let mut index = self.active_item_index;
         if index + 1 < self.items.len() {
             index += 1;
@@ -1589,6 +1629,10 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.uses_shared_tab_bar(cx) {
+            self.activate_shared_tab(SharedTabTarget::Last, window, cx);
+            return;
+        }
         let index = self.items.len().saturating_sub(1);
         self.activate_item(index, true, true, window, cx);
     }
@@ -4434,7 +4478,7 @@ impl Render for Pane {
             .contribute_context(&mut key_context, cx);
 
         let should_display_tab_bar = self.should_display_tab_bar.clone();
-        let display_tab_bar = should_display_tab_bar(window, cx);
+        let display_tab_bar = should_display_tab_bar(window, cx) && !self.uses_shared_tab_bar(cx);
         let Some(project) = self.project.upgrade() else {
             return div().track_focus(&self.focus_handle(cx));
         };
@@ -4495,6 +4539,10 @@ impl Render for Pane {
             .on_action(cx.listener(Self::go_to_newer_tag))
             .on_action(
                 cx.listener(|pane: &mut Pane, action: &ActivateItem, window, cx| {
+                    if pane.uses_shared_tab_bar(cx) {
+                        pane.activate_shared_tab(SharedTabTarget::Index(action.0), window, cx);
+                        return;
+                    }
                     pane.activate_item(
                         action.0.min(pane.items.len().saturating_sub(1)),
                         true,

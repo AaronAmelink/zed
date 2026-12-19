@@ -1,5 +1,5 @@
 use gpui::{
-    App, Context, Element, Entity, FontWeight, Render, Subscription, WeakEntity, Window, div,
+    App, Context, Element, Entity, FontWeight, Hsla, Render, Subscription, WeakEntity, Window, div,
 };
 use ui::text_for_keystrokes;
 use workspace::{HideStatusItem, StatusItemView, item::ItemHandle, ui::prelude::*};
@@ -87,22 +87,25 @@ impl ModeIndicator {
     }
 }
 
-impl Render for ModeIndicator {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let vim = self.vim();
-        let Some(vim) = vim else {
-            return div().hidden().into_any_element();
-        };
+/// What the mode indicator shows, shared with the statusline.
+pub(crate) struct ModeSegment {
+    pub pending: SharedString,
+    pub mode: Option<SharedString>,
+    pub foreground: Hsla,
+    pub background: Hsla,
+}
+
+impl ModeIndicator {
+    pub(crate) fn mode_segment(&self, cx: &mut Context<Self>) -> Option<ModeSegment> {
+        let vim = self.vim()?;
 
         let vim_readable = vim.read(cx);
         let status_label = vim_readable.status_label.clone();
         let temp_mode = vim_readable.temp_mode;
         let mode = vim_readable.mode;
 
-        let theme = cx.theme();
-        let colors = theme.colors();
-        let system_transparent = gpui::hsla(0.0, 0.0, 0.0, 0.0);
-        let vim_mode_text = match mode {
+        let colors = cx.theme().colors();
+        let foreground = match mode {
             crate::state::Mode::Normal => colors.vim_normal_foreground,
             crate::state::Mode::Insert => colors.vim_insert_foreground,
             crate::state::Mode::Replace => colors.vim_replace_foreground,
@@ -112,7 +115,7 @@ impl Render for ModeIndicator {
             crate::state::Mode::HelixNormal => colors.vim_helix_normal_foreground,
             crate::state::Mode::HelixSelect => colors.vim_helix_select_foreground,
         };
-        let bg_color = match mode {
+        let background = match mode {
             crate::state::Mode::Normal => colors.vim_normal_background,
             crate::state::Mode::Insert => colors.vim_insert_background,
             crate::state::Mode::Replace => colors.vim_replace_background,
@@ -123,55 +126,73 @@ impl Render for ModeIndicator {
             crate::state::Mode::HelixSelect => colors.vim_helix_select_background,
         };
 
-        let (label, mode): (SharedString, Option<SharedString>) = if let Some(label) = status_label
-        {
-            (label, None)
-        } else {
-            let mode_str = if temp_mode {
-                format!("(insert) {}", mode)
-            } else {
-                mode.to_string()
-            };
+        if let Some(label) = status_label {
+            return Some(ModeSegment {
+                pending: label,
+                mode: None,
+                foreground,
+                background,
+            });
+        }
 
-            let current_operators_description = self.current_operators_description(vim.clone(), cx);
-            let pending = self
-                .pending_keys
-                .as_ref()
-                .unwrap_or(&current_operators_description);
-            let mode = if bg_color != system_transparent {
-                mode_str.into()
-            } else {
-                format!("-- {} --", mode_str).into()
-            };
-            (pending.into(), Some(mode))
+        let mode_str = if temp_mode {
+            format!("(insert) {}", mode)
+        } else {
+            mode.to_string()
         };
+        let current_operators_description = self.current_operators_description(vim, cx);
+        let pending = self
+            .pending_keys
+            .clone()
+            .unwrap_or(current_operators_description);
+        let mode = if background != gpui::transparent_black() {
+            mode_str
+        } else {
+            format!("-- {} --", mode_str)
+        };
+        Some(ModeSegment {
+            pending: pending.into(),
+            mode: Some(mode.into()),
+            foreground,
+            background,
+        })
+    }
+}
+
+impl Render for ModeIndicator {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(segment) = self.mode_segment(cx) else {
+            return div().hidden().into_any_element();
+        };
+        let has_background = segment.background != gpui::transparent_black();
+
         h_flex()
             .h(ButtonSize::Default.rems())
             .gap_1()
-            .when(!label.is_empty(), |el| {
+            .when(!segment.pending.is_empty(), |el| {
                 el.child(
-                    Label::new(label)
+                    Label::new(segment.pending)
                         .size(LabelSize::Small)
                         .weight(FontWeight::MEDIUM),
                 )
             })
-            .when_some(mode, |el, mode| {
+            .when_some(segment.mode, |el, mode| {
                 el.child(
                     v_flex()
-                        .when(bg_color != system_transparent, |el| el.px_2())
+                        .when(has_background, |el| el.px_2())
                         // match with other icons at the bottom that use default buttons
                         .h(ButtonSize::Default.rems())
                         .justify_center()
                         .rounded_sm()
-                        .bg(bg_color)
+                        .bg(segment.background)
                         .child(
                             Label::new(mode)
                                 .size(LabelSize::Small)
                                 .weight(FontWeight::MEDIUM)
                                 .when(
-                                    bg_color != system_transparent
-                                        && vim_mode_text != system_transparent,
-                                    |el| el.color(Color::Custom(vim_mode_text)),
+                                    has_background
+                                        && segment.foreground != gpui::transparent_black(),
+                                    |el| el.color(Color::Custom(segment.foreground)),
                                 ),
                         ),
                 )

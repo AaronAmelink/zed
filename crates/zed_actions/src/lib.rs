@@ -729,6 +729,8 @@ pub enum RevealTarget {
     /// In the terminal dock, "regular" terminal items' place.
     #[default]
     Dock,
+    /// In an overlay in the middle of the window, closed when the task succeeds.
+    Floating,
 }
 
 /// Spawns a task with name or opens tasks modal.

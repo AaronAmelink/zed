@@ -17,6 +17,7 @@ mod object;
 mod replace;
 mod rewrap;
 mod state;
+mod statusline;
 mod surrounds;
 mod visual;
 
@@ -50,6 +51,7 @@ pub use settings::{
 use state::{
     HelixJumpBehaviour, HelixJumpLabel, Mode, Operator, RecordedSelection, SearchState, VimGlobals,
 };
+pub use statusline::{StatuslineLeft, StatuslineRight, statusline_items};
 use std::{mem, ops::Range, sync::Arc};
 use surrounds::SurroundsType;
 use theme_settings::ThemeSettings;

@@ -18,7 +18,7 @@
         "background": "#21252bff",
         "element.background": "#21252bff",
         "element.hover": "#2f333dff",
-        "element.active": "#333842ff",
+        "element.active": "#3d4350ff",
         "element.selected": "#2f333dff",
         "element.disabled": "#21252bff",
         "drop_target.background": "#83899480",
@@ -37,7 +37,7 @@
         "icon.disabled": "#5c6370ff",
         "icon.placeholder": "#7f848eff",
         "icon.accent": "#61afefff",
-        "status_bar.background": "#21252bff",
+        "status_bar.background": "#22262dff",
         "title_bar.background": "#21252bff",
         "title_bar.inactive_background": "#21252bff",
         "toolbar.background": "#282c34ff",
@@ -462,7 +462,23 @@
           "#98c379ff",
           "#c678ddff",
           "#56b6c2ff"
-        ]
+        ],
+        "vim.normal.background": "#98c379ff",
+        "vim.normal.foreground": "#282c34ff",
+        "vim.insert.background": "#61afefff",
+        "vim.insert.foreground": "#282c34ff",
+        "vim.visual.background": "#e5c07bff",
+        "vim.visual.foreground": "#282c34ff",
+        "vim.visual_line.background": "#e5c07bff",
+        "vim.visual_line.foreground": "#282c34ff",
+        "vim.visual_block.background": "#e5c07bff",
+        "vim.visual_block.foreground": "#282c34ff",
+        "vim.replace.background": "#e06c75ff",
+        "vim.replace.foreground": "#282c34ff",
+        "vim.helix_normal.background": "#98c379ff",
+        "vim.helix_normal.foreground": "#282c34ff",
+        "vim.helix_select.background": "#e5c07bff",
+        "vim.helix_select.foreground": "#282c34ff"
       }
     }
   ]
