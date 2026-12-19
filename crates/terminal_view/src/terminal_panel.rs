@@ -2,6 +2,7 @@ use std::{cmp, path::PathBuf, process::ExitStatus, sync::Arc, time::Duration};
 
 use crate::{
     TerminalView, default_working_directory,
+    floating_terminal::FloatingTerminal,
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
@@ -660,7 +661,10 @@ impl TerminalPanel {
 
         let task = prepare_task_for_spawn(task, &shell, is_windows);
 
-        if task.allow_concurrent_runs && task.use_new_terminal {
+        // Floating terminals never live in a pane, so there's no existing one to reuse.
+        if task.reveal_target == RevealTarget::Floating
+            || (task.allow_concurrent_runs && task.use_new_terminal)
+        {
             return self.spawn_in_new_terminal(task, window, cx);
         }
 
@@ -728,6 +732,17 @@ impl TerminalPanel {
                 })
                 .unwrap_or_else(|e| Task::ready(Err(e))),
             RevealTarget::Dock => self.add_terminal_task(spawn_task, reveal, window, cx),
+            RevealTarget::Floating => self
+                .workspace
+                .update(cx, |workspace, cx| {
+                    if !is_enabled_in_workspace(workspace, cx) {
+                        return Task::ready(Err(anyhow!(
+                            "terminal not yet supported for remote projects"
+                        )));
+                    }
+                    FloatingTerminal::spawn(workspace, spawn_task, window, cx)
+                })
+                .unwrap_or_else(|e| Task::ready(Err(e))),
         }
     }
 
@@ -1162,6 +1177,8 @@ impl TerminalPanel {
                         })
                         .detach();
                     }
+                    // Only terminals that live in a pane are replaced.
+                    RevealTarget::Floating => {}
                 },
                 RevealStrategy::NoFocus => match reveal_target {
                     RevealTarget::Center => {
@@ -1189,6 +1206,8 @@ impl TerminalPanel {
                         })
                         .detach();
                     }
+                    // Only terminals that live in a pane are replaced.
+                    RevealTarget::Floating => {}
                 },
                 RevealStrategy::Never => {}
             }

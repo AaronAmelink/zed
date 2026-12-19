@@ -219,8 +219,10 @@ impl WslRemoteConnection {
         version: Version,
         cx: &mut AsyncApp,
     ) -> Result<Arc<RelPath>> {
-        let version_str = match release_channel {
-            ReleaseChannel::Dev => "build".to_string(),
+        let bundled_server = super::bundled_server_binary(&self.platform, release_channel, cx);
+        let version_str = match (release_channel, &bundled_server) {
+            (ReleaseChannel::Dev, Some(bundled_server)) => bundled_server.version.clone(),
+            (ReleaseChannel::Dev, None) => "build".to_string(),
             _ => version.to_string(),
         };
 
@@ -274,14 +276,17 @@ impl WslRemoteConnection {
             return Ok(dst_path.into());
         }
 
-        let wanted_version = match release_channel {
-            ReleaseChannel::Nightly | ReleaseChannel::Dev => None,
-            _ => Some(cx.update(|cx| AppVersion::global(cx))),
+        let src_path = if let Some(bundled_server) = bundled_server {
+            bundled_server.path
+        } else {
+            let wanted_version = match release_channel {
+                ReleaseChannel::Nightly | ReleaseChannel::Dev => None,
+                _ => Some(cx.update(|cx| AppVersion::global(cx))),
+            };
+            delegate
+                .download_server_binary_locally(self.platform, release_channel, wanted_version, cx)
+                .await?
         };
-
-        let src_path = delegate
-            .download_server_binary_locally(self.platform, release_channel, wanted_version, cx)
-            .await?;
 
         let tmp_path = format!(
             "{}.{}.gz",

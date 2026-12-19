@@ -1091,8 +1091,10 @@ impl SshRemoteConnection {
         version: Version,
         cx: &mut AsyncApp,
     ) -> Result<Arc<RelPath>> {
-        let version_str = match release_channel {
-            ReleaseChannel::Dev => "build".to_string(),
+        let bundled_server = super::bundled_server_binary(&self.ssh_platform, release_channel, cx);
+        let version_str = match (release_channel, &bundled_server) {
+            (ReleaseChannel::Dev, Some(bundled_server)) => bundled_server.version.clone(),
+            (ReleaseChannel::Dev, None) => "build".to_string(),
             _ => version.to_string(),
         };
         let binary_name = format!(
@@ -1144,6 +1146,22 @@ impl SshRemoteConnection {
         }
 
         if binary_exists_on_server {
+            return Ok(dst_path.into());
+        }
+
+        if let Some(bundled_server) = bundled_server {
+            let tmp_path = remote_server_dir_relative().join(
+                RelPath::from_unix_str(&format!(
+                    "{}-download-{}.gz",
+                    binary_name,
+                    std::process::id()
+                ))
+                .context("building upload path for bundled remote server")?,
+            );
+            self.upload_local_server_binary(&bundled_server.path, &tmp_path, delegate, cx)
+                .await?;
+            self.extract_server_binary(&dst_path, &tmp_path, delegate, cx)
+                .await?;
             return Ok(dst_path.into());
         }
 

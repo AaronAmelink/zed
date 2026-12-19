@@ -555,6 +555,12 @@ pub struct TabBarSettingsContent {
     ///
     /// Default: false
     pub show_pinned_tabs_in_separate_row: Option<bool>,
+    /// Whether all splits share one tab bar, shown above them and listing every
+    /// open file, instead of each split having its own. Picking a tab shows the
+    /// file in the focused split, and closing a tab closes it in every split.
+    ///
+    /// Default: false
+    pub shared: Option<bool>,
 }
 
 #[with_fallible_options]

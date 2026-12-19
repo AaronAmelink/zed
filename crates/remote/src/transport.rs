@@ -20,6 +20,46 @@ pub mod mock;
 pub mod ssh;
 pub mod wsl;
 
+/// A remote server shipped alongside this build of Zed.
+///
+/// zed.dev publishes no remote servers for the dev channel, so release builds of
+/// a fork ship one next to the executable instead. It is installed under the
+/// build's commit so a server from an older build is never reused.
+pub(crate) struct BundledServerBinary {
+    pub path: std::path::PathBuf,
+    pub version: String,
+}
+
+pub(crate) fn bundled_server_binary(
+    platform: &RemotePlatform,
+    release_channel: release_channel::ReleaseChannel,
+    cx: &AsyncApp,
+) -> Option<BundledServerBinary> {
+    if release_channel != release_channel::ReleaseChannel::Dev {
+        return None;
+    }
+    let commit = cx.update(|cx| release_channel::AppCommitSha::try_global(cx))?;
+    let file_name = format!(
+        "zed-remote-server-{}-{}.gz",
+        platform.os.as_str(),
+        platform.arch.as_str()
+    );
+    let executable_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    // Windows installs the servers beside Zed.exe; a macOS bundle keeps them in
+    // Contents/Resources, next to Contents/MacOS.
+    [
+        executable_dir.join("remote_servers"),
+        executable_dir.join("../Resources/remote_servers"),
+    ]
+    .into_iter()
+    .map(|dir| dir.join(&file_name))
+    .find(|path| path.is_file())
+    .map(|path| BundledServerBinary {
+        path,
+        version: commit.full(),
+    })
+}
+
 /// Parses the output of `uname -sm` to determine the remote platform.
 /// Takes the last line to skip possible shell initialization output.
 fn parse_platform(output: &str) -> Result<RemotePlatform> {

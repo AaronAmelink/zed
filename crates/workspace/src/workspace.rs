@@ -18,6 +18,7 @@ mod persistence;
 pub mod searchable;
 pub mod security_modal;
 pub mod shared_screen;
+mod shared_tabs;
 pub use shared_screen::SharedScreen;
 pub mod focus_follows_mouse;
 mod status_bar;
@@ -415,6 +416,8 @@ actions!(
         ClearNavigationHistory,
         /// Closes the active dock.
         CloseActiveDock,
+        /// Closes the active split and moves its tabs into a neighboring split.
+        CloseSplit,
         /// Closes all docks.
         CloseAllDocks,
         /// Toggles all docks.
@@ -1746,6 +1749,7 @@ pub struct Workspace {
     worktree_trust_prompt_check: Option<Task<()>>,
     _schedule_serialize_ssh_paths: Option<Task<()>>,
     pane_history_timestamp: Arc<AtomicUsize>,
+    shared_tab_order: Vec<shared_tabs::SharedTabKey>,
     bounds: Bounds<Pixels>,
     pub centered_layout: bool,
     bounds_save_task_queued: Option<Task<()>>,
@@ -2049,6 +2053,7 @@ impl Workspace {
             );
             center_pane.set_can_split(Some(Arc::new(|_, _, _, _| true)));
             center_pane.set_should_display_welcome_page(true);
+            center_pane.set_in_center_group(true);
             center_pane
         });
         cx.subscribe_in(&center_pane, window, Self::handle_pane_event)
@@ -2265,6 +2270,7 @@ impl Workspace {
             leader_updates_tx,
             _subscriptions: subscriptions,
             pane_history_timestamp,
+            shared_tab_order: Vec::new(),
             workspace_actions: Default::default(),
             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
             bounds: Default::default(),
@@ -5176,6 +5182,7 @@ impl Workspace {
                 cx,
             );
             pane.set_can_split(Some(Arc::new(|_, _, _, _| true)));
+            pane.set_in_center_group(true);
             pane
         });
         cx.subscribe_in(&pane, window, Self::handle_pane_event)
@@ -6478,6 +6485,7 @@ impl Workspace {
         let mut serialize_workspace = true;
         match event {
             pane::Event::AddItem { item } => {
+                self.remember_shared_tab(item.as_ref(), cx);
                 item.added_to_pane(self, pane.clone(), window, cx);
                 cx.emit(Event::ItemAdded {
                     item: item.boxed_clone(),
@@ -6560,6 +6568,7 @@ impl Workspace {
                 {
                     entry.remove();
                 }
+                self.forget_closed_shared_tabs(cx);
                 cx.emit(Event::ItemRemoved {
                     item_id: item.item_id(),
                 });
@@ -8585,6 +8594,7 @@ impl Workspace {
             .on_action(cx.listener(Self::close_inactive_items_and_panes))
             .on_action(cx.listener(Self::close_all_items_and_panes))
             .on_action(cx.listener(Self::close_item_in_all_panes))
+            .on_action(cx.listener(Self::close_split))
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::send_keystrokes))
             .on_action(cx.listener(Self::add_folder_to_project))
@@ -9396,21 +9406,31 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
+        let is_a11y_active = window.is_a11y_active();
+        let shared_tab_bar = self.render_shared_tab_bar(window, cx);
+        let center = self.center.render(
+            self.zoomed.as_ref(),
+            self.maximized_pane.as_ref(),
+            render_cx,
+            window,
+            cx,
+        );
         div()
             .id("editor-region")
             .role(gpui::Role::Main)
             .aria_label("Editor")
-            .when(window.is_a11y_active(), |this| {
+            .when(is_a11y_active, |this| {
                 this.track_focus(&self.region_focus_handles.editor)
             })
             .size_full()
-            .child(self.center.render(
-                self.zoomed.as_ref(),
-                self.maximized_pane.as_ref(),
-                render_cx,
-                window,
-                cx,
-            ))
+            .map(|this| match shared_tab_bar {
+                Some(shared_tab_bar) => this
+                    .flex()
+                    .flex_col()
+                    .child(shared_tab_bar)
+                    .child(div().flex_1().min_h_0().w_full().child(center)),
+                None => this.child(center),
+            })
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
