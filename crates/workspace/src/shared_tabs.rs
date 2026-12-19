@@ -228,7 +228,7 @@ impl Workspace {
                 pane.remove_item(item.item_id(), false, false, window, cx)
             });
             neighbor.update(cx, |neighbor, cx| {
-                neighbor.add_item(item, false, false, None, window, cx)
+                neighbor.add_item_inner(item, false, false, false, None, window, cx)
             });
         }
 
@@ -372,7 +372,7 @@ mod tests {
         tests::init_test,
     };
     use fs::FakeFs;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
     use project::Project;
     use serde_json::json;
     use settings::SettingsStore;
