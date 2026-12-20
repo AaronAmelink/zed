@@ -24,6 +24,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: 0
+  ZED_COMMIT_SHA: ${{ github.sha }}
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -138,7 +139,8 @@ jobs:
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --prerelease --title "Windows build ($(echo "$GITHUB_SHA" | cut -c 1-7))" \
-            --notes "Built from ${GITHUB_SHA} on $(date -u +%Y-%m-%d). Unsigned, so SmartScreen warns on first run." \
+            --notes "Built from ${GITHUB_SHA} on $(date -u +%Y-%m-%d). Unsigned, so SmartScreen warns on first run.
+          sha: ${GITHUB_SHA}" \
             artifacts/Zed-x86_64.exe artifacts/zed-remote-server-linux-x86_64.gz
 
   publish_mac:
@@ -159,5 +161,6 @@ jobs:
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --prerelease --title "macOS build ($(echo "$GITHUB_SHA" | cut -c 1-7))" \
-            --notes "Built from ${GITHUB_SHA} on $(date -u +%Y-%m-%d). Ad-hoc signed: after installing, run xattr -dr com.apple.quarantine /Applications/Zed\ Dev.app" \
+            --notes "Built from ${GITHUB_SHA} on $(date -u +%Y-%m-%d). Ad-hoc signed: after installing, run xattr -dr com.apple.quarantine /Applications/Zed\ Dev.app
+          sha: ${GITHUB_SHA}" \
             artifacts/Zed-aarch64.dmg artifacts/zed-remote-server-linux-x86_64.gz
