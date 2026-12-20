@@ -62,6 +62,19 @@ impl Project {
         }
     }
 
+    /// How terminals of this project can reach the Claude Code bridge. SSH and
+    /// other remote servers cannot reach the loopback listener, and a WSL
+    /// distribution without interop cannot run the Windows CLI.
+    fn claude_bridge_terminal(&self, cx: &App) -> Option<terminal::ClaudeBridgeTerminal> {
+        if self.remote_client.is_none() {
+            Some(terminal::ClaudeBridgeTerminal::Local)
+        } else if self.is_via_wsl_with_host_interop(cx) {
+            Some(terminal::ClaudeBridgeTerminal::WslRemote)
+        } else {
+            None
+        }
+    }
+
     pub fn create_terminal_task(
         &mut self,
         spawn_task: SpawnInTerminal,
@@ -160,7 +173,7 @@ impl Project {
                 env,
                 reservation,
             } = project
-                .update(cx, |_, cx| {
+                .update(cx, |project, cx| {
                     let format_to_run = |spawn_task: &SpawnInTerminal| {
                         format_task_for_activation(
                             spawn_task,
@@ -173,8 +186,13 @@ impl Project {
                     let to_run =
                         (!activation_script.is_empty()).then(|| format_to_run(&spawn_task));
                     env.extend(spawn_task.env);
-                    if !is_via_remote {
-                        terminal::insert_claude_bridge_env(&mut env, cx.entity_id().as_u64(), cx);
+                    if let Some(bridge_terminal) = project.claude_bridge_terminal(cx) {
+                        terminal::insert_claude_bridge_env(
+                            &mut env,
+                            cx.entity_id().as_u64(),
+                            bridge_terminal,
+                            cx,
+                        );
                     }
                     match remote_client {
                         Some(remote_client) => match activation_script.clone() {
@@ -416,6 +434,16 @@ impl Project {
             .unwrap_or_default();
 
             if let Some(remote_client) = remote_client {
+                project.update(cx, |project, cx| {
+                    if let Some(bridge_terminal) = project.claude_bridge_terminal(cx) {
+                        terminal::insert_claude_bridge_env(
+                            &mut env,
+                            cx.entity_id().as_u64(),
+                            bridge_terminal,
+                            cx,
+                        );
+                    }
+                })?;
                 let (program, args) = match remote_shell {
                     Some(Shell::System) | None => (None, Vec::new()),
                     Some(Shell::Program(program)) => (Some(program), Vec::new()),
@@ -435,7 +463,12 @@ impl Project {
                     .await;
             }
             project.update(cx, |_, cx| {
-                terminal::insert_claude_bridge_env(&mut env, cx.entity_id().as_u64(), cx)
+                terminal::insert_claude_bridge_env(
+                    &mut env,
+                    cx.entity_id().as_u64(),
+                    terminal::ClaudeBridgeTerminal::Local,
+                    cx,
+                )
             })?;
             let builder = project
                 .update(cx, move |_, cx| {

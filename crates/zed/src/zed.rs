@@ -1,5 +1,4 @@
 mod app_menus;
-#[cfg(unix)]
 mod claude_code_bridge;
 mod keybinding_usage;
 pub mod edit_prediction_registry;
@@ -191,7 +190,6 @@ actions!(
 
 pub fn init(cx: &mut App) {
     keybinding_usage::init(cx);
-    #[cfg(unix)]
     claude_code_bridge::init(cx);
     #[cfg(target_os = "macos")]
     cx.on_action(|_: &Hide, cx| cx.hide());

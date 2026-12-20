@@ -65,6 +65,7 @@ pub(crate) fn init(cx: &mut App) {
 
 /// Formats the text typed into Claude Code's input for a file or line range.
 pub fn format_reference(path: &str, start_line: Option<u32>, end_line: Option<u32>) -> String {
+    let path = path.replace('\\', "/");
     match (start_line, end_line) {
         (Some(start), Some(end)) => format!("@{path} (lines {start}-{end}) "),
         (Some(line), None) | (None, Some(line)) => format!("@{path} (lines {line}-{line}) "),
@@ -83,7 +84,14 @@ fn is_claude_code_command_word(word: &str) -> bool {
     Path::new(word)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == CLAUDE_CODE_COMMAND)
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            let name = [".exe", ".cmd", ".bat", ".ps1"]
+                .iter()
+                .find_map(|suffix| name.strip_suffix(suffix))
+                .unwrap_or(&name);
+            name == CLAUDE_CODE_COMMAND
+        })
 }
 
 fn task_matches(task: &SpawnInTerminal) -> bool {
@@ -443,6 +451,23 @@ mod tests {
             command_label: "cargo run".into(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn test_format_reference_uses_forward_slashes() {
+        assert_eq!(
+            format_reference("src\\lib.rs", Some(1), Some(2)),
+            "@src/lib.rs (lines 1-2) "
+        );
+    }
+
+    #[test]
+    fn test_command_word_ignores_exe_suffix_and_case() {
+        assert!(is_claude_code_command_word("claude"));
+        assert!(is_claude_code_command_word("Claude.EXE"));
+        assert!(is_claude_code_command_word("\"claude.cmd\""));
+        assert!(is_claude_code_command_word("/usr/local/bin/claude"));
+        assert!(!is_claude_code_command_word("claudette.exe"));
     }
 
     #[test]

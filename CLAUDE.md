@@ -17,8 +17,9 @@ This is a personal fork of Zed (`origin` = AaronAmelink/zed), periodically rebas
 - Tab markers for unreviewed edits: `crates/workspace/src/pending_edits.rs`, `crates/agent_ui/src/pending_edit_marker.rs`
 - Keybinding usage tracking (`zed::OpenKeybindingUsage`): `crates/zed/src/zed/keybinding_usage.rs`
 - `open_locations` agent tool: `crates/agent/src/tools/open_locations_tool.rs`, `crates/agent_ui/src/open_locations.rs`
-- Claude Code bridge (terminal env `ZED_CUSTOM_CLAUDE*`, `hook`/`open-locations` CLI subcommands, edit review, `claude_code::QuickPrompt`): `crates/cli/src/claude_bridge.rs`, `crates/zed/src/zed/claude_code_bridge.rs`, `crates/agent_ui/src/claude_code_review.rs`, `crates/terminal_view/src/claude_quick_prompt.rs`
+- Claude Code bridge (loopback TCP listener with a per-process token on all platforms; terminal env `ZED_CUSTOM_CLAUDE`, `ZED_CUSTOM_CLAUDE_ADDRESS`, `ZED_CUSTOM_CLAUDE_TOKEN`, `ZED_CUSTOM_CLAUDE_PROJECT`; `hook`/`open-locations` CLI subcommands, edit review, `claude_code::QuickPrompt`): `crates/cli/src/claude_bridge.rs`, `crates/zed/src/zed/claude_code_bridge.rs`, `crates/agent_ui/src/claude_code_review.rs`, `crates/terminal_view/src/claude_quick_prompt.rs` Env vars reach local terminals and WSL remote terminals with interop (explicit `/mnt/<drive>` CLI path); a Windows `wsl.exe` shell gets them through `WSLENV`. SSH/other remotes get none. The app maps `/mnt/<drive>/...` to `<DRIVE>:/...` for local projects (`terminal_path_to_project_path`); remote buffers are reloaded through `Project::reload_buffers`.
 - Fork release builds: `.github/workflows/fork_release.yml`
+- Auto-update from the fork's GitHub releases (`auto_update_repository`, dev channel, compares commit SHAs): `crates/auto_update/src/github_releases.rs`
 
 ## Keep upstream rebases cheap
 

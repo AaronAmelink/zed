@@ -1602,8 +1602,108 @@ pub fn url_path_to_path(url_path: &str, path_style: PathStyle) -> &str {
     url_path
 }
 
+/// Translates a WSL drive mount path (`/mnt/c/Users/me`) to a Windows path
+/// (`C:/Users/me`). Returns `None` for any path that is not under `/mnt/<drive>`.
+pub fn wsl_mount_path_to_windows(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/mnt/")?;
+    let (drive, remainder) = match rest.split_once('/') {
+        Some((drive, remainder)) => (drive, remainder),
+        None => (rest, ""),
+    };
+    let mut drive_characters = drive.chars();
+    let letter = drive_characters.next()?;
+    if drive_characters.next().is_some() || !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    Some(format!(
+        "{}:/{}",
+        letter.to_ascii_uppercase(),
+        remainder
+    ))
+}
+
+/// Translates a Windows drive path (`C:\Users\me` or `C:/Users/me`) to the
+/// WSL mount path (`/mnt/c/Users/me`), assuming the default `/mnt` automount
+/// root. Returns `None` for paths without a drive letter.
+pub fn windows_path_to_wsl_mount(path: &str) -> Option<String> {
+    let mut characters = path.chars();
+    let letter = characters.next()?;
+    if !letter.is_ascii_alphabetic() || characters.next() != Some(':') {
+        return None;
+    }
+    let remainder = characters.as_str();
+    if !remainder.is_empty() && !remainder.starts_with(['/', '\\']) {
+        return None;
+    }
+    let remainder = remainder.replace('\\', "/");
+    Some(format!(
+        "/mnt/{}{}",
+        letter.to_ascii_lowercase(),
+        remainder.trim_end_matches('/')
+    ))
+}
+
+/// Translates the UNC form Windows uses for a WSL file
+/// (`\\wsl.localhost\Ubuntu\home\me` or `\\wsl$\Ubuntu\home\me`) to the Linux
+/// path inside that distribution (`/home/me`).
+pub fn wsl_unc_path_to_linux(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let rest = normalized
+        .strip_prefix("//wsl.localhost/")
+        .or_else(|| normalized.strip_prefix("//wsl$/"))?;
+    let (distribution, remainder) = rest.split_once('/').unwrap_or((rest, ""));
+    if distribution.is_empty() {
+        return None;
+    }
+    Some(format!("/{}", remainder.trim_end_matches('/')))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_wsl_unc_path_to_linux() {
+        assert_eq!(
+            wsl_unc_path_to_linux(r"\\wsl.localhost\Ubuntu\home\me\proj").as_deref(),
+            Some("/home/me/proj")
+        );
+        assert_eq!(
+            wsl_unc_path_to_linux(r"\\wsl$\Ubuntu\home\me").as_deref(),
+            Some("/home/me")
+        );
+        assert_eq!(wsl_unc_path_to_linux(r"\\wsl.localhost\Ubuntu").as_deref(), Some("/"));
+        assert_eq!(wsl_unc_path_to_linux(r"C:\Users\me"), None);
+        assert_eq!(wsl_unc_path_to_linux("/home/me"), None);
+    }
+
+    #[test]
+    fn test_wsl_mount_path_to_windows() {
+        assert_eq!(
+            wsl_mount_path_to_windows("/mnt/c/Users/me/a.rs").as_deref(),
+            Some("C:/Users/me/a.rs")
+        );
+        assert_eq!(wsl_mount_path_to_windows("/mnt/D/x").as_deref(), Some("D:/x"));
+        assert_eq!(wsl_mount_path_to_windows("/mnt/c").as_deref(), Some("C:/"));
+        assert_eq!(wsl_mount_path_to_windows("/home/me/a.rs"), None);
+        assert_eq!(wsl_mount_path_to_windows("/mnt/wsl/x"), None);
+        assert_eq!(wsl_mount_path_to_windows("/mnt/1/x"), None);
+        assert_eq!(wsl_mount_path_to_windows("src/a.rs"), None);
+    }
+
+    #[test]
+    fn test_windows_path_to_wsl_mount() {
+        assert_eq!(
+            windows_path_to_wsl_mount("C:/Users/me/Zed/bin/zed.exe").as_deref(),
+            Some("/mnt/c/Users/me/Zed/bin/zed.exe")
+        );
+        assert_eq!(
+            windows_path_to_wsl_mount(r"D:\work\a.rs").as_deref(),
+            Some("/mnt/d/work/a.rs")
+        );
+        assert_eq!(windows_path_to_wsl_mount("C:").as_deref(), Some("/mnt/c"));
+        assert_eq!(windows_path_to_wsl_mount("/home/me"), None);
+        assert_eq!(windows_path_to_wsl_mount("C:relative"), None);
+    }
+
     use super::*;
     use util_macros::perf;
 

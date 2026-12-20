@@ -238,6 +238,22 @@ async fn open_project_buffer(
         .await
 }
 
+/// Reloads a clean buffer from disk through the project, which also works when
+/// the file is on a remote machine.
+async fn reload_buffer_from_disk(
+    project: &Entity<Project>,
+    buffer: &Entity<Buffer>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let reload = project.update(cx, |project, cx| {
+        let mut buffers = collections::HashSet::default();
+        buffers.insert(buffer.clone());
+        project.reload_buffers(buffers, false, cx)
+    });
+    reload.await?;
+    Ok(())
+}
+
 /// Takes the content Claude Code is about to edit as the baseline. Returns
 /// `None` when the buffer has unsaved changes, because the file on disk is
 /// then not what the user sees.
@@ -263,10 +279,7 @@ async fn record_baseline(
         return Ok(None);
     }
 
-    buffer
-        .update(cx, |buffer, cx| buffer.reload(cx))
-        .await
-        .log_err();
+    reload_buffer_from_disk(project, &buffer, cx).await.log_err();
     let text = buffer.read_with(cx, |buffer, _| buffer.as_rope().clone());
     Ok(Some(Baseline::Existing(text)))
 }
@@ -298,29 +311,39 @@ async fn record_edit(
         ));
     }
 
-    let fs = project.read_with(cx, |project, _| project.fs().clone());
-    let new_text = fs
-        .load(abs_path)
-        .await
-        .with_context(|| format!("could not read {}", abs_path.display()))?;
-    let diff = buffer
-        .read_with(cx, |buffer, cx| buffer.diff(new_text, cx))
-        .await;
-
     let base_text = match baseline {
         Baseline::Existing(text) => Some(text),
         Baseline::New => None,
     };
-    cx.update(|cx| {
-        buffer.update(cx, |buffer, cx| {
-            buffer.apply_diff(diff, cx);
-            let mtime = buffer.file().and_then(|file| file.disk_state().mtime());
-            buffer.did_reload(buffer.version(), buffer.line_ending(), mtime, cx);
+    if project.read_with(cx, |project, _| project.is_local()) {
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        let new_text = fs
+            .load(abs_path)
+            .await
+            .with_context(|| format!("could not read {}", abs_path.display()))?;
+        let diff = buffer
+            .read_with(cx, |buffer, cx| buffer.diff(new_text, cx))
+            .await;
+        cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.apply_diff(diff, cx);
+                let mtime = buffer.file().and_then(|file| file.disk_state().mtime());
+                buffer.did_reload(buffer.version(), buffer.line_ending(), mtime, cx);
+            });
+            action_log.update(cx, |action_log, cx| {
+                action_log.buffer_edited_from_disk(buffer.clone(), base_text, cx)
+            });
         });
+    } else {
+        // The file lives on the remote machine, which this process cannot read
+        // directly, so the project reloads the buffer through the remote server.
+        reload_buffer_from_disk(project, &buffer, cx)
+            .await
+            .with_context(|| format!("could not reload {}", abs_path.display()))?;
         action_log.update(cx, |action_log, cx| {
             action_log.buffer_edited_from_disk(buffer.clone(), base_text, cx)
         });
-    });
+    }
     Ok(format!("recorded the edit of {}", abs_path.display()))
 }
 
@@ -346,7 +369,7 @@ pub fn resolve_location_path(
     exists: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let path = Path::new(raw);
-    if path.is_absolute() {
+    if path.has_root() {
         return exists(path).then(|| path.to_path_buf());
     }
     std::iter::once(cwd)

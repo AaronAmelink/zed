@@ -663,7 +663,9 @@ pub fn insert_zed_terminal_env(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaudeBridgeEnvironment {
     pub executable: std::path::PathBuf,
-    pub socket: std::path::PathBuf,
+    /// `host:port` of the loopback listener.
+    pub address: String,
+    pub token: String,
 }
 
 struct GlobalClaudeBridgeEnvironment(ClaudeBridgeEnvironment);
@@ -674,24 +676,107 @@ pub fn set_claude_bridge_environment(environment: ClaudeBridgeEnvironment, cx: &
     cx.set_global(GlobalClaudeBridgeEnvironment(environment));
 }
 
-/// Adds the variables that let a process in a local terminal (such as Claude
-/// Code's hooks) talk back to this Zed process. Does nothing until the bridge
-/// has been started.
-pub fn insert_claude_bridge_env(env: &mut HashMap<String, String>, project_id: u64, cx: &App) {
+/// Where the shell of a terminal runs, which decides how it can reach the
+/// bridge. SSH and other remote terminals cannot reach the loopback listener of
+/// this process, so they get no variables at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeBridgeTerminal {
+    /// A shell on this machine. On Windows it may still be `wsl.exe`.
+    Local,
+    /// A shell inside a WSL distribution that the remote server runs in, which
+    /// can start Windows executables through WSL interop.
+    WslRemote,
+}
+
+const CLAUDE_BRIDGE_ENVIRONMENT_NAMES: [&str; 4] = [
+    "ZED_CUSTOM_CLAUDE",
+    "ZED_CUSTOM_CLAUDE_ADDRESS",
+    "ZED_CUSTOM_CLAUDE_TOKEN",
+    "ZED_CUSTOM_CLAUDE_PROJECT",
+];
+
+/// Adds the variables that let a process in a terminal (such as Claude Code's
+/// hooks) talk back to this Zed process. Does nothing until the bridge has
+/// been started.
+pub fn insert_claude_bridge_env(
+    env: &mut HashMap<String, String>,
+    project_id: u64,
+    terminal: ClaudeBridgeTerminal,
+    cx: &App,
+) {
     let Some(GlobalClaudeBridgeEnvironment(environment)) =
         cx.try_global::<GlobalClaudeBridgeEnvironment>()
     else {
         return;
     };
+    let inherited_wslenv = env
+        .get("WSLENV")
+        .cloned()
+        .or_else(|| std::env::var("WSLENV").ok());
+    apply_claude_bridge_env(
+        env,
+        environment,
+        project_id,
+        terminal,
+        cfg!(windows),
+        inherited_wslenv.as_deref(),
+    );
+}
+
+fn apply_claude_bridge_env(
+    env: &mut HashMap<String, String>,
+    environment: &ClaudeBridgeEnvironment,
+    project_id: u64,
+    terminal: ClaudeBridgeTerminal,
+    host_is_windows: bool,
+    inherited_wslenv: Option<&str>,
+) {
+    let executable = environment.executable.to_string_lossy().into_owned();
+    let executable = match terminal {
+        ClaudeBridgeTerminal::Local => executable,
+        ClaudeBridgeTerminal::WslRemote => {
+            match util::paths::windows_path_to_wsl_mount(&executable) {
+                Some(executable) => executable,
+                None => return,
+            }
+        }
+    };
+    env.insert("ZED_CUSTOM_CLAUDE".to_string(), executable);
     env.insert(
-        "ZED_CUSTOM_CLAUDE".to_string(),
-        environment.executable.to_string_lossy().into_owned(),
+        "ZED_CUSTOM_CLAUDE_ADDRESS".to_string(),
+        environment.address.clone(),
     );
     env.insert(
-        "ZED_CUSTOM_CLAUDE_SOCKET".to_string(),
-        environment.socket.to_string_lossy().into_owned(),
+        "ZED_CUSTOM_CLAUDE_TOKEN".to_string(),
+        environment.token.clone(),
     );
     env.insert("ZED_CUSTOM_CLAUDE_PROJECT".to_string(), project_id.to_string());
+
+    // A `wsl.exe` shell in a Windows terminal only sees Windows variables that
+    // WSLENV lists. The executable is flagged `/p` so WSL converts the Windows
+    // path to its /mnt form.
+    if terminal == ClaudeBridgeTerminal::Local && host_is_windows {
+        let mut entries = inherited_wslenv
+            .unwrap_or_default()
+            .split(':')
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        for name in CLAUDE_BRIDGE_ENVIRONMENT_NAMES {
+            let flagged = if name == "ZED_CUSTOM_CLAUDE" {
+                format!("{name}/p")
+            } else {
+                name.to_string()
+            };
+            let already_listed = entries
+                .iter()
+                .any(|entry| entry.split('/').next() == Some(name));
+            if !already_listed {
+                entries.push(flagged);
+            }
+        }
+        env.insert("WSLENV".to_string(), entries.join(":"));
+    }
 }
 
 ///Upward flowing events, for changing the title and such
@@ -3655,6 +3740,12 @@ fn normalize_script_command_name(argument: &str) -> Option<String> {
         .and_then(|file_stem| file_stem.to_str())
         .and_then(normalize_path_command_name)?;
 
+    if file_stem == "cli"
+        && path.parent().and_then(|parent| parent.file_name()) == Some("claude-code".as_ref())
+    {
+        return Some("claude".to_string());
+    }
+
     if file_stem != "index" {
         return Some(file_stem);
     }
@@ -3767,6 +3858,91 @@ pub fn rgba_color(r: u8, g: u8, b: u8) -> Hsla {
 
 #[cfg(test)]
 mod tests {
+    fn bridge_environment() -> ClaudeBridgeEnvironment {
+        ClaudeBridgeEnvironment {
+            executable: std::path::PathBuf::from("C:/Users/me/AppData/Local/Zed/bin/zed.exe"),
+            address: "127.0.0.1:4000".to_string(),
+            token: "secret".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_claude_bridge_env_for_wsl_remote_terminal() {
+        let mut env = HashMap::default();
+        apply_claude_bridge_env(
+            &mut env,
+            &bridge_environment(),
+            7,
+            ClaudeBridgeTerminal::WslRemote,
+            true,
+            Some("FOO/p"),
+        );
+        assert_eq!(
+            env.get("ZED_CUSTOM_CLAUDE").map(String::as_str),
+            Some("/mnt/c/Users/me/AppData/Local/Zed/bin/zed.exe")
+        );
+        assert_eq!(
+            env.get("ZED_CUSTOM_CLAUDE_ADDRESS").map(String::as_str),
+            Some("127.0.0.1:4000")
+        );
+        assert_eq!(env.get("ZED_CUSTOM_CLAUDE_PROJECT").map(String::as_str), Some("7"));
+        assert!(!env.contains_key("WSLENV"));
+    }
+
+    #[test]
+    fn test_claude_bridge_env_skips_wsl_remote_without_a_windows_path() {
+        let mut environment = bridge_environment();
+        environment.executable = std::path::PathBuf::from("/usr/bin/zed");
+        let mut env = HashMap::default();
+        apply_claude_bridge_env(
+            &mut env,
+            &environment,
+            7,
+            ClaudeBridgeTerminal::WslRemote,
+            false,
+            None,
+        );
+        assert!(env.is_empty());
+    }
+
+    #[test]
+    fn test_claude_bridge_env_extends_wslenv_for_local_windows_terminal() {
+        let mut env = HashMap::default();
+        apply_claude_bridge_env(
+            &mut env,
+            &bridge_environment(),
+            7,
+            ClaudeBridgeTerminal::Local,
+            true,
+            Some("FOO/p:ZED_CUSTOM_CLAUDE_TOKEN"),
+        );
+        assert_eq!(
+            env.get("ZED_CUSTOM_CLAUDE").map(String::as_str),
+            Some("C:/Users/me/AppData/Local/Zed/bin/zed.exe")
+        );
+        assert_eq!(
+            env.get("WSLENV").map(String::as_str),
+            Some(
+                "FOO/p:ZED_CUSTOM_CLAUDE_TOKEN:ZED_CUSTOM_CLAUDE/p:ZED_CUSTOM_CLAUDE_ADDRESS:ZED_CUSTOM_CLAUDE_PROJECT"
+            )
+        );
+    }
+
+    #[test]
+    fn test_claude_bridge_env_leaves_wslenv_alone_off_windows() {
+        let mut env = HashMap::default();
+        apply_claude_bridge_env(
+            &mut env,
+            &bridge_environment(),
+            7,
+            ClaudeBridgeTerminal::Local,
+            false,
+            None,
+        );
+        assert!(env.contains_key("ZED_CUSTOM_CLAUDE_TOKEN"));
+        assert!(!env.contains_key("WSLENV"));
+    }
+
     use std::time::Duration;
 
     use super::*;
@@ -3864,6 +4040,21 @@ mod tests {
         assert_eq!(normalize_path_command_name("zsh"), Some("zsh".into()));
         assert_eq!(normalize_path_command_name("-zsh"), None);
         assert_eq!(normalize_path_command_name("pwsh.exe"), Some("pwsh".into()));
+    }
+
+    #[test]
+    fn test_foreground_process_command_for_claude_code_npm_install() {
+        assert_eq!(
+            foreground_process_command_from_argv(&[
+                "node.exe".to_string(),
+                "/Users/me/node_modules/@anthropic-ai/claude-code/cli.js".to_string(),
+            ]),
+            Some("claude".to_string())
+        );
+        assert_eq!(
+            foreground_process_command_from_argv(&["Claude.EXE".to_string()]),
+            Some("claude".to_string())
+        );
     }
 
     #[test]
