@@ -17,6 +17,8 @@ use smol::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
 };
+mod github_releases;
+
 use std::mem;
 use std::{
     env::{
@@ -278,7 +280,7 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
         let updater = AutoUpdater::new(version, client, cx);
 
         let poll_for_updates = ReleaseChannel::try_global(cx)
-            .map(|channel| channel.poll_for_updates())
+            .map(|channel| github_releases::polls_for_updates(channel, OS, ARCH))
             .unwrap_or(false);
 
         if option_env!("ZED_UPDATE_EXPLANATION").is_none()
@@ -322,7 +324,7 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
     }
 
     if !ReleaseChannel::try_global(cx)
-        .map(|channel| channel.poll_for_updates())
+        .map(|channel| github_releases::polls_for_updates(channel, OS, ARCH))
         .unwrap_or(false)
     {
         return;
@@ -357,7 +359,10 @@ pub fn release_notes_url(cx: &mut App) -> Option<String> {
         ReleaseChannel::Nightly => {
             "https://github.com/zed-industries/zed/commits/nightly/".to_string()
         }
-        ReleaseChannel::Dev => "https://github.com/zed-industries/zed/commits/main/".to_string(),
+        ReleaseChannel::Dev => {
+            let repository = github_releases::AutoUpdateRepository::get_global(cx);
+            github_releases::release_page_url(&repository.0, OS, ARCH)
+        }
     };
     Some(url)
 }
@@ -755,19 +760,49 @@ impl AutoUpdater {
             cx.notify();
         });
 
-        let fetched_release_data =
-            Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
-        let fetched_version = fetched_release_data.clone().version;
-        let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
-        let newer_version = Self::check_if_fetched_version_is_newer(
-            release_channel,
-            app_commit_sha,
-            installed_version,
-            fetched_version,
-            previous_status.clone(),
-        )?;
+        let app_commit_sha = cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full()));
+        let (fetched_release_data, newer_version) =
+            if github_releases::uses_fork_releases(release_channel, OS, ARCH) {
+                let repository = cx.update(|cx| {
+                    github_releases::AutoUpdateRepository::get_global(cx)
+                        .0
+                        .clone()
+                });
+                let already_updated = match &previous_status {
+                    AutoUpdateStatus::Updated { version } => Some(version),
+                    _ => None,
+                };
+                match github_releases::find_update(
+                    &client,
+                    &repository,
+                    OS,
+                    ARCH,
+                    app_commit_sha.as_deref(),
+                    &installed_version,
+                    already_updated,
+                )
+                .await?
+                {
+                    Some((release, version)) => (Some(release), Some(version)),
+                    None => (None, None),
+                }
+            } else {
+                let release =
+                    Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx)
+                        .await?;
+                let newer_version = Self::check_if_fetched_version_is_newer(
+                    release_channel,
+                    Ok(app_commit_sha),
+                    installed_version,
+                    release.version.clone(),
+                    previous_status.clone(),
+                )?;
+                (Some(release), newer_version)
+            };
 
-        let Some(newer_version) = newer_version else {
+        let (Some(newer_version), Some(fetched_release_data)) =
+            (newer_version, fetched_release_data)
+        else {
             this.update(cx, |this, cx| {
                 this.status = match previous_status {
                     AutoUpdateStatus::Updated { .. } => previous_status,
