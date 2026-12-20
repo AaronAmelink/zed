@@ -605,6 +605,36 @@ impl ActionLog {
         tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
     }
 
+    /// Marks a buffer as edited by an agent that works outside of Zed and
+    /// wrote the file on disk, after the buffer was reloaded from it.
+    ///
+    /// `base_text` is the buffer's content before the agent's write. It is only
+    /// used when the buffer is not tracked yet; an already tracked buffer keeps
+    /// the base it has, so earlier unreviewed edits stay in the diff.
+    pub fn buffer_edited_from_disk(
+        &mut self,
+        buffer: Entity<Buffer>,
+        base_text: Option<Rope>,
+        cx: &mut Context<Self>,
+    ) {
+        let new_version = buffer.read(cx).version();
+        let was_tracked = self.tracked_buffers.contains_key(&buffer);
+        let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
+        if !was_tracked && let Some(base_text) = base_text {
+            tracked_buffer.diff_base = base_text;
+        }
+        if let TrackedBufferStatus::Deleted = tracked_buffer.status {
+            tracked_buffer.status = TrackedBufferStatus::Modified;
+        }
+        tracked_buffer.version = new_version;
+        tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+    }
+
+    /// Returns whether the buffer is tracked, whether or not it has unreviewed edits.
+    pub fn is_tracking(&self, buffer: &Entity<Buffer>) -> bool {
+        self.tracked_buffers.contains_key(buffer)
+    }
+
     pub fn will_delete_buffer(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
         // Ok to propagate file read time removal to linked action log
         self.remove_file_read_time(&buffer, cx);

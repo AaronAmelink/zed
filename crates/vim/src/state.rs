@@ -150,6 +150,7 @@ pub enum Operator {
     RecordRegister,
     ReplayRegister,
     ToggleComments,
+    SendToAgent,
     ToggleBlockComments,
     ReplaceWithRegister,
     Exchange,
@@ -1122,6 +1123,7 @@ impl Operator {
             Operator::RecordRegister => "q",
             Operator::ReplayRegister => "@",
             Operator::ToggleComments => "gc",
+            Operator::SendToAgent => "agent",
             Operator::ToggleBlockComments => "gb",
             Operator::HelixMatch => "helix_m",
             Operator::HelixNext { .. } => "helix_next",
@@ -1210,6 +1212,7 @@ impl Operator {
             | Operator::ChangeSurrounds { target: None, .. }
             | Operator::OppositeCase
             | Operator::ToggleComments
+            | Operator::SendToAgent
             | Operator::ToggleBlockComments
             | Operator::HelixMatch
             | Operator::HelixNext { .. }
@@ -1248,6 +1251,7 @@ impl Operator {
             | Operator::HelixSurroundReplace { .. }
             | Operator::HelixSurroundDelete => true,
             Operator::Yank
+            | Operator::SendToAgent
             | Operator::Object { .. }
             | Operator::FindForward { .. }
             | Operator::FindBackward { .. }

@@ -1,6 +1,7 @@
 mod edit_prediction_button;
 mod edit_prediction_context_view;
 mod rate_prediction_modal;
+mod statusline_segment;
 
 use command_palette_hooks::CommandPaletteFilter;
 use edit_prediction::ResetOnboarding;
@@ -38,6 +39,7 @@ actions!(
 
 pub fn init(cx: &mut App) {
     feature_gate_predict_edits_actions(cx);
+    statusline_segment::init(cx);
 
     cx.observe_new(move |workspace: &mut Workspace, _, _cx| {
         workspace.register_action(|workspace, _: &RatePredictions, window, cx| {

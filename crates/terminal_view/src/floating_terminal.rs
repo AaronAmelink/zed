@@ -1,7 +1,7 @@
 use anyhow::Result;
 use gpui::{
     Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
-    Task, WeakEntity, Window,
+    Pixels, Size, Task, WeakEntity, Window, size,
 };
 use task::{HideStrategy, SpawnInTerminal};
 use terminal::Terminal;
@@ -81,19 +81,27 @@ impl Focusable for FloatingTerminal {
 
 impl ModalView for FloatingTerminal {}
 
+/// The size of a floating overlay hosted in the modal layer.
+pub fn floating_overlay_size(window: &Window) -> Size<Pixels> {
+    let viewport = window.viewport_size();
+    // The modal layer places modals 5rem below the top of the window, so the
+    // height leaves room for that offset plus a matching gap at the bottom.
+    let offset = rems(5.).to_pixels(window.rem_size());
+    size(
+        viewport.width * 0.9,
+        (viewport.height * 0.85).min(viewport.height - offset * 2.),
+    )
+}
+
 impl Render for FloatingTerminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size();
-        // The modal layer places modals 5rem below the top of the window, so the
-        // height leaves room for that offset plus a matching gap at the bottom.
-        let offset = rems(5.).to_pixels(window.rem_size());
-        let height = (viewport.height * 0.85).min(viewport.height - offset * 2.);
+        let overlay_size = floating_overlay_size(window);
 
         v_flex()
             .elevation_3(cx)
             .overflow_hidden()
-            .w(viewport.width * 0.9)
-            .h(height)
+            .w(overlay_size.width)
+            .h(overlay_size.height)
             .child(self.terminal_view.clone())
     }
 }

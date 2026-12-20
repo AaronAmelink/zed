@@ -3,6 +3,7 @@ pub mod agent_connection_store;
 mod agent_diff;
 mod agent_panel;
 mod agent_registry_ui;
+pub mod claude_code_review;
 mod completion_provider;
 mod config_options;
 mod context_server_configuration;
@@ -10,6 +11,7 @@ pub(crate) mod conversation_view;
 mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;
+mod floating_agent;
 mod external_source_prompt;
 mod mention_set;
 mod message_editor;
@@ -17,7 +19,10 @@ mod mode_selector;
 mod model_search;
 mod model_selector;
 mod model_selector_popover;
+mod open_locations;
+mod pending_edit_marker;
 mod profile_selector;
+mod statusline_segment;
 mod system_notifications;
 pub mod terminal_thread_metadata_store;
 #[cfg(any(test, feature = "test-support"))]
@@ -287,6 +292,8 @@ actions!(
         ToggleNewThreadMenu,
         /// Toggles the options menu for agent settings and preferences.
         ToggleOptionsMenu,
+        /// Toggles a floating overlay with the agent conversation over the editor.
+        ToggleFloatingAgent,
         /// Toggles the profile or mode selector for switching between agent profiles.
         ToggleProfileSelector,
         /// Cycles through available session modes.
@@ -321,6 +328,10 @@ actions!(
         UndoLastReject,
         /// Keeps all suggestions or changes.
         KeepAll,
+        /// Moves to the next hunk with unreviewed agent changes, continuing into the next changed file.
+        GoToNextAgentHunk,
+        /// Moves to the previous hunk with unreviewed agent changes, continuing into the previous changed file.
+        GoToPreviousAgentHunk,
         /// Allow this operation only this time.
         AllowOnce,
         /// Allow this operation and remember the choice.
@@ -677,6 +688,8 @@ pub fn init(
         init_language_model_settings(cx);
     }
     agent_panel::init(cx);
+    statusline_segment::init(cx);
+    claude_code_review::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);

@@ -3438,3 +3438,49 @@ async fn test_project_search_opens_in_normal_mode(cx: &mut gpui::TestAppContext)
         assert_eq!(vim_mode, Some(Mode::Normal));
     });
 }
+
+#[gpui::test]
+async fn test_send_to_agent_operator(cx: &mut gpui::TestAppContext) {
+    let mut cx = VimTestContext::new(cx, true).await;
+
+    let sent_text = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let editor = cx.editor.clone();
+    cx.update(|_, cx| {
+        let sent_text = sent_text.clone();
+        cx.on_action(move |_: &zed_actions::agent::AddSelectionToThread, cx| {
+            let text = editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                let selection = editor.selections.newest::<Point>(&snapshot);
+                editor
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .text_for_range(selection.range())
+                    .collect::<String>()
+            });
+            sent_text.borrow_mut().push(text);
+        });
+    });
+
+    cx.set_state("one\ntˇwo words\nthree", Mode::Normal);
+    cx.simulate_keystrokes("g @ w");
+    cx.run_until_parked();
+    cx.assert_state("one\ntˇwo words\nthree", Mode::Normal);
+
+    cx.simulate_keystrokes("g @ g @");
+    cx.run_until_parked();
+    cx.assert_state("one\ntˇwo words\nthree", Mode::Normal);
+
+    cx.simulate_keystrokes("g @ i w");
+    cx.run_until_parked();
+    cx.assert_state("one\ntˇwo words\nthree", Mode::Normal);
+
+    cx.simulate_keystrokes("v j g @");
+    cx.run_until_parked();
+    cx.assert_state("one\ntwo words\nthˇree", Mode::Normal);
+
+    assert_eq!(
+        sent_text.borrow().as_slice(),
+        ["two ", "two words\n", "two", "wo words\nthr"]
+    );
+}

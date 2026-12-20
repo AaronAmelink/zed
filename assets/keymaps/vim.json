@@ -265,6 +265,7 @@
       "] c": "editor::GoToHunk",
       "[ c": "editor::GoToPreviousHunk",
       "g c": "vim::PushToggleComments",
+      "g @": "vim::PushSendToAgent",
       "g b": "vim::PushToggleBlockComments",
     },
   },
@@ -322,6 +323,7 @@
       "a": ["vim::PushObject", { "around": true }],
       "g shift-r": ["vim::Paste", { "preserve_clipboard": true }],
       "g c": "vim::ToggleComments",
+      "g @": "vim::SendToAgent",
       "g b": "vim::ToggleBlockComments",
       "g q": "vim::Rewrap",
       "g w": "vim::Rewrap",
@@ -787,6 +789,25 @@
     },
   },
   {
+    "context": "vim_operator == d && agent_diff",
+    "bindings": {
+      "p": "agent::Reject", // "d p"
+      "r": "agent::Reject", // "d r"
+      "u": "agent::Keep", // "d u"
+      "shift-p": "agent::RejectAll", // "d shift-p"
+      "shift-u": "agent::KeepAll", // "d shift-u"
+    },
+  },
+  {
+    "context": "Editor && vim_mode == normal && editor_agent_diff",
+    "bindings": {
+      "] c": "agent::GoToNextAgentHunk",
+      "[ c": "agent::GoToPreviousAgentHunk",
+      "] h": "agent::GoToNextAgentHunk",
+      "[ h": "agent::GoToPreviousAgentHunk",
+    },
+  },
+  {
     "context": "vim_operator == gu",
     "bindings": {
       "g u": "vim::CurrentLine",
@@ -859,6 +880,12 @@
     "context": "vim_operator == sh",
     "bindings": {
       "!": "vim::CurrentLine",
+    },
+  },
+  {
+    "context": "vim_operator == agent",
+    "bindings": {
+      "g @": "vim::CurrentLine",
     },
   },
   {

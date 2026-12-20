@@ -4126,6 +4126,10 @@ impl ThreadView {
 
     // thread stuff
 
+    pub fn has_thread_error(&self) -> bool {
+        self.thread_error.is_some()
+    }
+
     pub fn clear_thread_error(&mut self, cx: &mut Context<Self>) {
         self.thread_error = None;
         self.thread_error_markdown = None;

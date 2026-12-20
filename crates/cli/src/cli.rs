@@ -105,3 +105,202 @@ impl CliResponseSink for ipc::IpcSender<CliResponse> {
         ipc::IpcSender::send(self, response).map_err(|error| anyhow::anyhow!("{error}"))
     }
 }
+
+/// Set in every local terminal to the executable that implements the Claude
+/// Code `hook` and `open-locations` subcommands.
+pub const CLAUDE_BRIDGE_EXECUTABLE_ENV_VAR_NAME: &str = "ZED_CUSTOM_CLAUDE";
+/// Set in every local terminal to the Unix socket of the Zed process that
+/// spawned it.
+pub const CLAUDE_BRIDGE_SOCKET_ENV_VAR_NAME: &str = "ZED_CUSTOM_CLAUDE_SOCKET";
+/// Set in every local terminal to the id of the project that owns it.
+pub const CLAUDE_BRIDGE_PROJECT_ENV_VAR_NAME: &str = "ZED_CUSTOM_CLAUDE_PROJECT";
+
+/// The subset of the JSON that Claude Code writes to a hook's stdin which the
+/// bridge needs. Unknown fields are ignored.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClaudeHookInput {
+    pub hook_event_name: String,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub tool_input: Option<ClaudeToolInput>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClaudeToolInput {
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+impl ClaudeHookInput {
+    pub fn parse(json: &str) -> Result<Self> {
+        serde_json::from_str(json).map_err(|error| anyhow::anyhow!("invalid hook input: {error}"))
+    }
+
+    pub fn file_path(&self) -> Option<&str> {
+        self.tool_input.as_ref()?.file_path.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestedLocation {
+    pub path: String,
+    /// 1-based.
+    pub start_line: u32,
+    /// 1-based, inclusive.
+    pub end_line: u32,
+}
+
+impl RequestedLocation {
+    /// Parses `path`, `path:LINE` and `path:START-END`.
+    pub fn parse(argument: &str) -> Result<Self> {
+        let (path, start_line, end_line) = match argument.rsplit_once(':') {
+            Some((path, range)) if !path.is_empty() => match parse_line_range(range) {
+                Some((start_line, end_line)) => (path, start_line, end_line),
+                None => (argument, 1, 1),
+            },
+            _ => (argument, 1, 1),
+        };
+        anyhow::ensure!(!path.is_empty(), "empty location");
+        anyhow::ensure!(
+            start_line >= 1 && end_line >= start_line,
+            "invalid line range in {argument:?}: lines are 1-based and the end must not precede the start"
+        );
+        Ok(Self {
+            path: path.to_string(),
+            start_line,
+            end_line,
+        })
+    }
+}
+
+fn parse_line_range(range: &str) -> Option<(u32, u32)> {
+    match range.split_once('-') {
+        Some((start, end)) => Some((start.parse().ok()?, end.parse().ok()?)),
+        None => {
+            let line = range.parse().ok()?;
+            Some((line, line))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "request", rename_all = "snake_case")]
+pub enum BridgeRequest {
+    Hook {
+        project_id: Option<u64>,
+        input: ClaudeHookInput,
+    },
+    OpenLocations {
+        project_id: Option<u64>,
+        cwd: PathBuf,
+        title: String,
+        locations: Vec<RequestedLocation>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SkippedLocation {
+    pub location: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BridgeResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub opened: Vec<String>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedLocation>,
+}
+
+impl BridgeResponse {
+    pub fn success(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn failure(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod claude_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_hook_input() {
+        let input = ClaudeHookInput::parse(
+            r#"{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Edit",
+                "tool_input":{"file_path":"/repo/src/lib.rs","old_string":"a","new_string":"b"},
+                "cwd":"/repo","tool_use_id":"toolu_1","transcript_path":"/x"}"#,
+        )
+        .unwrap();
+        assert_eq!(input.hook_event_name, "PreToolUse");
+        assert_eq!(input.tool_name.as_deref(), Some("Edit"));
+        assert_eq!(input.file_path(), Some("/repo/src/lib.rs"));
+        assert_eq!(input.cwd.as_deref(), Some("/repo"));
+        assert_eq!(input.tool_use_id.as_deref(), Some("toolu_1"));
+
+        let without_path = ClaudeHookInput::parse(r#"{"hook_event_name":"PostToolUse"}"#).unwrap();
+        assert_eq!(without_path.file_path(), None);
+
+        assert!(ClaudeHookInput::parse("not json").is_err());
+        assert!(ClaudeHookInput::parse(r#"{"tool_name":"Edit"}"#).is_err());
+    }
+
+    #[test]
+    fn test_parse_requested_location() {
+        let location = |path: &str, start_line, end_line| RequestedLocation {
+            path: path.to_string(),
+            start_line,
+            end_line,
+        };
+        assert_eq!(
+            RequestedLocation::parse("a/b.rs:10-42").unwrap(),
+            location("a/b.rs", 10, 42)
+        );
+        assert_eq!(
+            RequestedLocation::parse("b.rs:7").unwrap(),
+            location("b.rs", 7, 7)
+        );
+        assert_eq!(
+            RequestedLocation::parse("b.rs").unwrap(),
+            location("b.rs", 1, 1)
+        );
+        assert_eq!(
+            RequestedLocation::parse("C:\\repo\\b.rs:3").unwrap(),
+            location("C:\\repo\\b.rs", 3, 3)
+        );
+        assert!(RequestedLocation::parse("b.rs:0").is_err());
+        assert!(RequestedLocation::parse("b.rs:9-3").is_err());
+        assert!(RequestedLocation::parse("").is_err());
+    }
+
+    #[test]
+    fn test_bridge_request_round_trip() {
+        let request = BridgeRequest::OpenLocations {
+            project_id: Some(4),
+            cwd: PathBuf::from("/repo"),
+            title: "Callers".into(),
+            locations: vec![RequestedLocation::parse("a.rs:1-2").unwrap()],
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<BridgeRequest>(&json).unwrap(), request);
+    }
+}

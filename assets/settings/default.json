@@ -290,6 +290,11 @@
   // Whether to optimize Zed's interface for assistive technology such as screen
   // readers.
   "accessible_mode": false,
+  // Whether to count how often each key binding is used, saved to
+  // `keybinding_usage.json` in the data directory. Only key sequences that
+  // resolve to an action are counted, never typed text. Use the
+  // `zed::OpenKeybindingUsage` action to see the report.
+  "keybinding_usage_tracking": true,
   // Whether to use the system provided dialogs for Open and Save As.
   // When set to false, Zed will use the built-in keyboard-first pickers.
   "use_system_path_prompts": true,
@@ -1340,6 +1345,7 @@
           "list_agents_and_models": true,
           "list_directory": true,
           "move_path": true,
+          "open_locations": true,
           "read_file": true,
           "rename_symbol": true,
           "search_web": true,
@@ -1365,6 +1371,7 @@
           "grep": true,
           "list_agents_and_models": true,
           "list_directory": true,
+          "open_locations": true,
           "read_file": true,
           "search_web": true,
           "skill": true,

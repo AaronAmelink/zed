@@ -90,6 +90,12 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: false
     pub accessible_mode: Option<bool>,
+    /// Whether to count how often each key binding is used, saved to
+    /// `keybinding_usage.json` in the data directory. Only key sequences that
+    /// resolve to an action are counted, never typed text.
+    ///
+    /// Default: true
+    pub keybinding_usage_tracking: Option<bool>,
     /// Whether to use the system provided dialogs for Open and Save As.
     /// When set to false, Zed will use the built-in keyboard-first pickers.
     ///

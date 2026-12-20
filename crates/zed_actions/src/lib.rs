@@ -56,6 +56,10 @@ actions!(
         /// Opens the user keymap file.
         #[action(deprecated_aliases = ["zed_actions::OpenKeymap"])]
         OpenKeymapFile,
+        /// Opens a report of how often each key binding has been used.
+        OpenKeybindingUsage,
+        /// Clears all recorded key binding usage and starts tracking afresh.
+        ResetKeybindingUsage,
         /// Opens the keymap editor.
         #[action(deprecated_aliases = ["zed_actions::OpenKeymapEditor"])]
         OpenKeymap,
@@ -915,6 +919,38 @@ pub mod preview {
                 OpenPreviewToTheSide,
             ]
         );
+    }
+}
+
+pub mod claude_code {
+    use gpui::{Action, actions};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    actions!(
+        claude_code,
+        [
+            /// Opens a small prompt that sends your text, plus a reference to the
+            /// current selection or file, to the running Claude Code terminal
+            /// without leaving the editor.
+            QuickPrompt
+        ]
+    );
+
+    /// Types an `@` file reference into the input of the running Claude Code
+    /// terminal without submitting it, then focuses that terminal.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = claude_code)]
+    #[serde(deny_unknown_fields)]
+    pub struct InsertReference {
+        /// The file path relative to its worktree root.
+        pub path: String,
+        /// The first line of the referenced range, 1-based. Omit to reference the whole file.
+        #[serde(default)]
+        pub start_line: Option<u32>,
+        /// The last line of the referenced range, 1-based and inclusive.
+        #[serde(default)]
+        pub end_line: Option<u32>,
     }
 }
 

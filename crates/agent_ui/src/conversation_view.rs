@@ -1754,6 +1754,8 @@ impl ConversationView {
         // root thread covers the whole conversation.
         if thread.read(cx).parent_session_id().is_none() {
             AgentDiff::set_active_thread(&self.workspace, thread.clone(), window, cx);
+            let action_log = thread.read(cx).action_log().clone();
+            crate::pending_edit_marker::PendingEditMarker::track(&self.workspace, &action_log, cx);
         }
 
         let connection = thread.read(cx).connection().clone();
@@ -2070,6 +2072,7 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::open_locations::handle_thread_event(&self.workspace, thread, event, window, cx);
         let session_id = thread.read(cx).session_id().clone();
         let is_current_owner = self.as_connected().is_some_and(|connected| {
             connected
