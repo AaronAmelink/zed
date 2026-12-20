@@ -109,9 +109,12 @@ impl CliResponseSink for ipc::IpcSender<CliResponse> {
 /// Set in every local terminal to the executable that implements the Claude
 /// Code `hook` and `open-locations` subcommands.
 pub const CLAUDE_BRIDGE_EXECUTABLE_ENV_VAR_NAME: &str = "ZED_CUSTOM_CLAUDE";
-/// Set in every local terminal to the Unix socket of the Zed process that
-/// spawned it.
-pub const CLAUDE_BRIDGE_SOCKET_ENV_VAR_NAME: &str = "ZED_CUSTOM_CLAUDE_SOCKET";
+/// Set in every local terminal to the `host:port` of the loopback listener of
+/// the Zed process that spawned it.
+pub const CLAUDE_BRIDGE_ADDRESS_ENV_VAR_NAME: &str = "ZED_CUSTOM_CLAUDE_ADDRESS";
+/// Set in every local terminal to the secret that every bridge request must
+/// carry.
+pub const CLAUDE_BRIDGE_TOKEN_ENV_VAR_NAME: &str = "ZED_CUSTOM_CLAUDE_TOKEN";
 /// Set in every local terminal to the id of the project that owns it.
 pub const CLAUDE_BRIDGE_PROJECT_ENV_VAR_NAME: &str = "ZED_CUSTOM_CLAUDE_PROJECT";
 
@@ -158,7 +161,9 @@ pub struct RequestedLocation {
 }
 
 impl RequestedLocation {
-    /// Parses `path`, `path:LINE` and `path:START-END`.
+    /// Parses `path`, `path:LINE` and `path:START-END`. The suffix is taken
+    /// from the right and must be numeric, so a Windows drive letter such as
+    /// `C:\repo\a.rs` is never mistaken for a line suffix.
     pub fn parse(argument: &str) -> Result<Self> {
         let (path, start_line, end_line) = match argument.rsplit_once(':') {
             Some((path, range)) if !path.is_empty() => match parse_line_range(range) {
@@ -203,6 +208,33 @@ pub enum BridgeRequest {
         title: String,
         locations: Vec<RequestedLocation>,
     },
+}
+
+/// What the client sends on the wire: the request plus the shared secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BridgeMessage {
+    pub token: String,
+    #[serde(flatten)]
+    pub request: BridgeRequest,
+}
+
+/// The part of a message that is read before anything else is trusted.
+#[derive(Debug, Deserialize)]
+pub struct BridgeMessageToken {
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Compares two secrets without stopping at the first difference.
+pub fn tokens_match(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    let mut difference = (expected.len() ^ provided.len()) as u64;
+    for index in 0..expected.len() {
+        let provided_byte = provided.get(index).copied().unwrap_or(0);
+        difference |= u64::from(expected[index] ^ provided_byte);
+    }
+    difference == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -287,9 +319,52 @@ mod claude_bridge_tests {
             RequestedLocation::parse("C:\\repo\\b.rs:3").unwrap(),
             location("C:\\repo\\b.rs", 3, 3)
         );
+        assert_eq!(
+            RequestedLocation::parse("C:\\repo\\a.rs:10-20").unwrap(),
+            location("C:\\repo\\a.rs", 10, 20)
+        );
+        assert_eq!(
+            RequestedLocation::parse("C:/repo/a.rs:10").unwrap(),
+            location("C:/repo/a.rs", 10, 10)
+        );
+        assert_eq!(
+            RequestedLocation::parse("C:\\repo\\a.rs").unwrap(),
+            location("C:\\repo\\a.rs", 1, 1)
+        );
+        assert_eq!(
+            RequestedLocation::parse("C:/repo/a.rs").unwrap(),
+            location("C:/repo/a.rs", 1, 1)
+        );
         assert!(RequestedLocation::parse("b.rs:0").is_err());
         assert!(RequestedLocation::parse("b.rs:9-3").is_err());
         assert!(RequestedLocation::parse("").is_err());
+    }
+
+    #[test]
+    fn test_tokens_match() {
+        assert!(tokens_match("secret", "secret"));
+        assert!(!tokens_match("secret", "secreT"));
+        assert!(!tokens_match("secret", "secre"));
+        assert!(!tokens_match("secret", "secret2"));
+        assert!(!tokens_match("secret", ""));
+    }
+
+    #[test]
+    fn test_bridge_message_carries_token() {
+        let message = BridgeMessage {
+            token: "abc".into(),
+            request: BridgeRequest::Hook {
+                project_id: None,
+                input: ClaudeHookInput::default(),
+            },
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        let token: BridgeMessageToken = serde_json::from_str(&json).unwrap();
+        assert_eq!(token.token, "abc");
+        assert_eq!(serde_json::from_str::<BridgeMessage>(&json).unwrap(), message);
+
+        let without_token: BridgeMessageToken = serde_json::from_str(r#"{"request":"hook"}"#).unwrap();
+        assert!(!tokens_match("abc", &without_token.token));
     }
 
     #[test]

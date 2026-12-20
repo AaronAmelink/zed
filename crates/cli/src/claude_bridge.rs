@@ -1,13 +1,19 @@
 use cli::{
-    BridgeRequest, BridgeResponse, CLAUDE_BRIDGE_PROJECT_ENV_VAR_NAME,
-    CLAUDE_BRIDGE_SOCKET_ENV_VAR_NAME, ClaudeHookInput, RequestedLocation,
+    BridgeMessage, BridgeRequest, BridgeResponse, CLAUDE_BRIDGE_ADDRESS_ENV_VAR_NAME,
+    CLAUDE_BRIDGE_PROJECT_ENV_VAR_NAME, CLAUDE_BRIDGE_TOKEN_ENV_VAR_NAME, ClaudeHookInput,
+    RequestedLocation,
 };
 use std::{
     ffi::OsString,
-    io::{self, Read as _},
-    path::{Path, PathBuf},
+    io::{self, BufRead as _, Read as _, Write as _},
+    net::{TcpStream, ToSocketAddrs as _},
     time::Duration,
 };
+
+struct BridgeEndpoint {
+    address: String,
+    token: String,
+}
 
 const HOOK_TIMEOUT: Duration = Duration::from_secs(4);
 const OPEN_LOCATIONS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -17,14 +23,17 @@ const OPEN_LOCATIONS_TIMEOUT: Duration = Duration::from_secs(30);
 pub fn run_if_invoked() -> Option<i32> {
     let mut arguments = std::env::args_os().skip(1);
     let subcommand = arguments.next()?;
-    let socket_path = PathBuf::from(std::env::var_os(CLAUDE_BRIDGE_SOCKET_ENV_VAR_NAME)?);
+    let endpoint = BridgeEndpoint {
+        address: std::env::var(CLAUDE_BRIDGE_ADDRESS_ENV_VAR_NAME).ok()?,
+        token: std::env::var(CLAUDE_BRIDGE_TOKEN_ENV_VAR_NAME).ok()?,
+    };
     let project_id = std::env::var(CLAUDE_BRIDGE_PROJECT_ENV_VAR_NAME)
         .ok()
         .and_then(|value| value.parse::<u64>().ok());
     match subcommand.to_str()? {
-        "hook" => Some(run_hook(&socket_path, project_id)),
+        "hook" => Some(run_hook(&endpoint, project_id)),
         "open-locations" => Some(run_open_locations(
-            &socket_path,
+            &endpoint,
             project_id,
             arguments.collect(),
         )),
@@ -34,7 +43,7 @@ pub fn run_if_invoked() -> Option<i32> {
 
 /// Hook output is read by Claude Code, so everything here goes to stderr and
 /// the exit code is always zero.
-fn run_hook(socket_path: &Path, project_id: Option<u64>) -> i32 {
+fn run_hook(endpoint: &BridgeEndpoint, project_id: Option<u64>) -> i32 {
     let mut raw_input = String::new();
     if let Err(error) = io::stdin().read_to_string(&mut raw_input) {
         eprintln!("zed: could not read hook input: {error}");
@@ -48,7 +57,7 @@ fn run_hook(socket_path: &Path, project_id: Option<u64>) -> i32 {
         }
     };
     match send_request(
-        socket_path,
+        endpoint,
         &BridgeRequest::Hook { project_id, input },
         HOOK_TIMEOUT,
     ) {
@@ -60,7 +69,7 @@ fn run_hook(socket_path: &Path, project_id: Option<u64>) -> i32 {
 }
 
 fn run_open_locations(
-    socket_path: &Path,
+    endpoint: &BridgeEndpoint,
     project_id: Option<u64>,
     arguments: Vec<OsString>,
 ) -> i32 {
@@ -79,7 +88,7 @@ fn run_open_locations(
         }
     };
     let response = match send_request(
-        socket_path,
+        endpoint,
         &BridgeRequest::OpenLocations {
             project_id,
             cwd,
@@ -147,19 +156,24 @@ fn parse_open_locations_arguments(
     Ok((title.unwrap_or_else(|| "Locations".to_string()), locations))
 }
 
-#[cfg(unix)]
 fn send_request(
-    socket_path: &Path,
+    endpoint: &BridgeEndpoint,
     request: &BridgeRequest,
     timeout: Duration,
 ) -> io::Result<BridgeResponse> {
-    use std::io::{BufRead as _, Write as _};
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path)?;
+    let socket_address = endpoint
+        .address
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::other("the bridge address did not resolve"))?;
+    let mut stream = TcpStream::connect_timeout(&socket_address, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;
+    let message = BridgeMessage {
+        token: endpoint.token.clone(),
+        request: request.clone(),
+    };
+    let mut line = serde_json::to_vec(&message).map_err(io::Error::other)?;
     line.push(b'\n');
     stream.write_all(&line)?;
     stream.flush()?;
@@ -167,18 +181,6 @@ fn send_request(
     let mut response_line = String::new();
     io::BufReader::new(stream).read_line(&mut response_line)?;
     serde_json::from_str(&response_line).map_err(io::Error::other)
-}
-
-#[cfg(not(unix))]
-fn send_request(
-    _socket_path: &Path,
-    _request: &BridgeRequest,
-    _timeout: Duration,
-) -> io::Result<BridgeResponse> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the Claude Code bridge is not supported on this platform",
-    ))
 }
 
 #[cfg(test)]
