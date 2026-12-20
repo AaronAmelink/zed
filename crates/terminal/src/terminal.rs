@@ -659,6 +659,41 @@ pub fn insert_zed_terminal_env(
     env.insert("TERM_PROGRAM_VERSION".to_string(), version.to_string());
 }
 
+/// How a terminal reaches the Claude Code bridge of this Zed process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeBridgeEnvironment {
+    pub executable: std::path::PathBuf,
+    pub socket: std::path::PathBuf,
+}
+
+struct GlobalClaudeBridgeEnvironment(ClaudeBridgeEnvironment);
+
+impl gpui::Global for GlobalClaudeBridgeEnvironment {}
+
+pub fn set_claude_bridge_environment(environment: ClaudeBridgeEnvironment, cx: &mut App) {
+    cx.set_global(GlobalClaudeBridgeEnvironment(environment));
+}
+
+/// Adds the variables that let a process in a local terminal (such as Claude
+/// Code's hooks) talk back to this Zed process. Does nothing until the bridge
+/// has been started.
+pub fn insert_claude_bridge_env(env: &mut HashMap<String, String>, project_id: u64, cx: &App) {
+    let Some(GlobalClaudeBridgeEnvironment(environment)) =
+        cx.try_global::<GlobalClaudeBridgeEnvironment>()
+    else {
+        return;
+    };
+    env.insert(
+        "ZED_CUSTOM_CLAUDE".to_string(),
+        environment.executable.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "ZED_CUSTOM_CLAUDE_SOCKET".to_string(),
+        environment.socket.to_string_lossy().into_owned(),
+    );
+    env.insert("ZED_CUSTOM_CLAUDE_PROJECT".to_string(), project_id.to_string());
+}
+
 ///Upward flowing events, for changing the title and such
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {

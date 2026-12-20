@@ -1,4 +1,5 @@
 pub mod active_file_name;
+pub mod statusline_segments;
 pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
@@ -19,6 +20,8 @@ pub mod searchable;
 pub mod security_modal;
 pub mod shared_screen;
 mod shared_tabs;
+pub mod claude_code_target;
+pub mod pending_edits;
 pub use shared_screen::SharedScreen;
 pub mod focus_follows_mouse;
 mod status_bar;

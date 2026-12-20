@@ -1,6 +1,8 @@
-use crate::{Keep, KeepAll, OpenAgentDiff, Reject, RejectAll};
+use crate::{
+    GoToNextAgentHunk, GoToPreviousAgentHunk, Keep, KeepAll, OpenAgentDiff, Reject, RejectAll,
+};
 use acp_thread::{AcpThread, AcpThreadEvent};
-use action_log::{ActionLogTelemetry, LastRejectUndo};
+use action_log::{ActionLog, ActionLogTelemetry, LastRejectUndo};
 use agent_settings::AgentSettings;
 use anyhow::Result;
 use buffer_diff::DiffHunkStatus;
@@ -38,10 +40,44 @@ use workspace::{
 };
 use zed_actions::assistant::ToggleFocus;
 
+/// Where the edits under review come from: a native agent thread, or the
+/// Claude Code session running in a terminal.
+#[derive(Clone, PartialEq)]
+pub(crate) enum ReviewSource {
+    Thread(Entity<AcpThread>),
+    ClaudeCode(Entity<ActionLog>),
+}
+
+impl ReviewSource {
+    pub(crate) fn action_log(&self, cx: &App) -> Entity<ActionLog> {
+        match self {
+            Self::Thread(thread) => thread.read(cx).action_log().clone(),
+            Self::ClaudeCode(action_log) => action_log.clone(),
+        }
+    }
+
+    fn telemetry(&self, cx: &App) -> ActionLogTelemetry {
+        match self {
+            Self::Thread(thread) => ActionLogTelemetry::from(thread.read(cx)),
+            Self::ClaudeCode(_) => ActionLogTelemetry {
+                agent_telemetry_id: "claude-code".into(),
+                session_id: "claude-code".into(),
+            },
+        }
+    }
+
+    fn title(&self, cx: &App) -> Option<SharedString> {
+        match self {
+            Self::Thread(thread) => thread.read(cx).title(),
+            Self::ClaudeCode(_) => Some("Claude Code".into()),
+        }
+    }
+}
+
 pub struct AgentDiffPane {
     multibuffer: Entity<MultiBuffer>,
     editor: Entity<SplittableEditor>,
-    thread: Entity<AcpThread>,
+    source: ReviewSource,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
     _subscriptions: Vec<Subscription>,
@@ -54,8 +90,17 @@ impl AgentDiffPane {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
+        Self::deploy_source(ReviewSource::Thread(thread), workspace, window, cx)
+    }
+
+    pub(crate) fn deploy_source(
+        source: ReviewSource,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>> {
         workspace.update(cx, |workspace, cx| {
-            Self::deploy_in_workspace(thread, workspace, window, cx)
+            Self::deploy_source_in_workspace(source, workspace, window, cx)
         })
     }
 
@@ -65,23 +110,32 @@ impl AgentDiffPane {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
+        Self::deploy_source_in_workspace(ReviewSource::Thread(thread), workspace, window, cx)
+    }
+
+    pub(crate) fn deploy_source_in_workspace(
+        source: ReviewSource,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
         let existing_diff = workspace
             .items_of_type::<AgentDiffPane>(cx)
-            .find(|diff| diff.read(cx).thread == thread);
+            .find(|diff| diff.read(cx).source == source);
 
         if let Some(existing_diff) = existing_diff {
             workspace.activate_item(&existing_diff, true, true, window, cx);
             existing_diff
         } else {
             let agent_diff = cx
-                .new(|cx| AgentDiffPane::new(thread.clone(), workspace.weak_handle(), window, cx));
+                .new(|cx| AgentDiffPane::new(source.clone(), workspace.weak_handle(), window, cx));
             workspace.add_item_to_center(Box::new(agent_diff.clone()), window, cx);
             agent_diff
         }
     }
 
-    pub fn new(
-        thread: Entity<AcpThread>,
+    pub(crate) fn new(
+        source: ReviewSource,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -89,7 +143,8 @@ impl AgentDiffPane {
         let focus_handle = cx.focus_handle();
         let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
 
-        let project = thread.read(cx).project().clone();
+        let action_log = source.action_log(cx);
+        let project = action_log.read(cx).project().clone();
         let editor = cx.new(|cx| {
             let workspace_entity = workspace.upgrade().expect("workspace must exist");
             let diff_display_editor = SplittableEditor::new(
@@ -101,32 +156,34 @@ impl AgentDiffPane {
                 cx,
             );
             diff_display_editor
-                .set_diff_hunk_renderer(Some(agent_diff_renderer(&thread, workspace.clone())), cx);
+                .set_diff_hunk_renderer(Some(agent_diff_renderer(&source, workspace.clone())), cx);
             diff_display_editor.update_editors(cx, |editor, _cx| {
                 editor.register_addon(AgentDiffAddon);
             });
             diff_display_editor
         });
 
-        let action_log = thread.read(cx).action_log().clone();
+        let mut subscriptions = vec![
+            cx.observe_in(&action_log, window, |this, _action_log, window, cx| {
+                this.update_excerpts(window, cx)
+            }),
+            cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
+                if event == &(EditorEvent::SelectionsChanged { local: true }) {
+                    cx.emit(event.clone())
+                }
+            }),
+        ];
+        if let ReviewSource::Thread(thread) = &source {
+            subscriptions.push(cx.subscribe(thread, |this, _thread, event, cx| {
+                this.handle_acp_thread_event(event, cx)
+            }));
+        }
 
         let mut this = Self {
-            _subscriptions: vec![
-                cx.observe_in(&action_log, window, |this, _action_log, window, cx| {
-                    this.update_excerpts(window, cx)
-                }),
-                cx.subscribe(&thread, |this, _thread, event, cx| {
-                    this.handle_acp_thread_event(event, cx)
-                }),
-                cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
-                    if event == &(EditorEvent::SelectionsChanged { local: true }) {
-                        cx.emit(event.clone())
-                    }
-                }),
-            ],
+            _subscriptions: subscriptions,
             multibuffer,
             editor,
-            thread,
+            source,
             focus_handle,
             workspace,
         };
@@ -135,12 +192,7 @@ impl AgentDiffPane {
     }
 
     fn update_excerpts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let changed_buffers = self
-            .thread
-            .read(cx)
-            .action_log()
-            .read(cx)
-            .changed_buffers(cx);
+        let changed_buffers = self.source.action_log(cx).read(cx).changed_buffers(cx);
 
         // Sort edited files alphabetically for consistency with Git diff view
         let mut sorted_buffers: Vec<_> = changed_buffers.collect();
@@ -271,7 +323,7 @@ impl AgentDiffPane {
         let rhs_editor = self.editor.read(cx).rhs_editor().clone();
         rhs_editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
-            keep_edits_in_selection(editor, &snapshot, &self.thread, window, cx);
+            keep_edits_in_selection(editor, &snapshot, &self.source, window, cx);
         });
     }
 
@@ -282,7 +334,7 @@ impl AgentDiffPane {
             reject_edits_in_selection(
                 editor,
                 &snapshot,
-                &self.thread,
+                &self.source,
                 self.workspace.clone(),
                 window,
                 cx,
@@ -297,7 +349,7 @@ impl AgentDiffPane {
             reject_edits_in_ranges(
                 editor,
                 &snapshot,
-                &self.thread,
+                &self.source,
                 vec![editor::Anchor::Min..editor::Anchor::Max],
                 self.workspace.clone(),
                 window,
@@ -307,8 +359,8 @@ impl AgentDiffPane {
     }
 
     fn keep_all(&mut self, _: &KeepAll, _window: &mut Window, cx: &mut Context<Self>) {
-        let telemetry = ActionLogTelemetry::from(self.thread.read(cx));
-        let action_log = self.thread.read(cx).action_log().clone();
+        let telemetry = self.source.telemetry(cx);
+        let action_log = self.source.action_log(cx);
         action_log.update(cx, |action_log, cx| {
             action_log.keep_all_edits(Some(telemetry), cx)
         });
@@ -318,7 +370,7 @@ impl AgentDiffPane {
 fn keep_edits_in_selection(
     editor: &mut Editor,
     buffer_snapshot: &MultiBufferSnapshot,
-    thread: &Entity<AcpThread>,
+    source: &ReviewSource,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
@@ -327,13 +379,13 @@ fn keep_edits_in_selection(
         .disjoint_anchor_ranges()
         .collect::<Vec<_>>();
 
-    keep_edits_in_ranges(editor, buffer_snapshot, thread, ranges, window, cx)
+    keep_edits_in_ranges(editor, buffer_snapshot, source, ranges, window, cx)
 }
 
 fn reject_edits_in_selection(
     editor: &mut Editor,
     buffer_snapshot: &MultiBufferSnapshot,
-    thread: &Entity<AcpThread>,
+    source: &ReviewSource,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut Context<Editor>,
@@ -345,7 +397,7 @@ fn reject_edits_in_selection(
     reject_edits_in_ranges(
         editor,
         buffer_snapshot,
-        thread,
+        source,
         ranges,
         workspace,
         window,
@@ -356,7 +408,7 @@ fn reject_edits_in_selection(
 fn keep_edits_in_ranges(
     editor: &mut Editor,
     buffer_snapshot: &MultiBufferSnapshot,
-    thread: &Entity<AcpThread>,
+    source: &ReviewSource,
     ranges: Vec<Range<editor::Anchor>>,
     window: &mut Window,
     cx: &mut Context<Editor>,
@@ -371,8 +423,8 @@ fn keep_edits_in_ranges(
     for hunk in &diff_hunks_in_ranges {
         let buffer = multibuffer.read(cx).buffer(hunk.buffer_id);
         if let Some(buffer) = buffer {
-            let action_log = thread.read(cx).action_log().clone();
-            let telemetry = ActionLogTelemetry::from(thread.read(cx));
+            let action_log = source.action_log(cx);
+            let telemetry = source.telemetry(cx);
             action_log.update(cx, |action_log, cx| {
                 action_log.keep_edits_in_range(
                     buffer,
@@ -388,7 +440,7 @@ fn keep_edits_in_ranges(
 fn reject_edits_in_ranges(
     editor: &mut Editor,
     buffer_snapshot: &MultiBufferSnapshot,
-    thread: &Entity<AcpThread>,
+    source: &ReviewSource,
     ranges: Vec<Range<editor::Anchor>>,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
@@ -413,8 +465,8 @@ fn reject_edits_in_ranges(
         }
     }
 
-    let action_log = thread.read(cx).action_log().clone();
-    let telemetry = ActionLogTelemetry::from(thread.read(cx));
+    let action_log = source.action_log(cx);
+    let telemetry = source.telemetry(cx);
     let mut undo_buffers = Vec::new();
 
     for (buffer, ranges) in ranges_by_buffer {
@@ -542,7 +594,7 @@ impl Item for AgentDiffPane {
     }
 
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
-        let title = self.thread.read(cx).title();
+        let title = self.source.title(cx);
 
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             let title = title.map(|title| title.to_string());
@@ -612,7 +664,7 @@ impl Item for AgentDiffPane {
         Self: Sized,
     {
         Task::ready(Some(cx.new(|cx| {
-            Self::new(self.thread.clone(), self.workspace.clone(), window, cx)
+            Self::new(self.source.clone(), self.workspace.clone(), window, cx)
         })))
     }
 
@@ -682,7 +734,7 @@ impl Item for AgentDiffPane {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        match self.thread.read(cx).title() {
+        match self.source.title(cx) {
             Some(title) => format!("Review: {}", truncate_and_trailoff(&title, 20)).into(),
             None => "Review".into(),
         }
@@ -740,16 +792,16 @@ impl Render for AgentDiffPane {
 }
 
 struct AgentDiffHunkRenderer {
-    thread: Entity<AcpThread>,
+    source: ReviewSource,
     workspace: WeakEntity<Workspace>,
 }
 
 fn agent_diff_renderer(
-    thread: &Entity<AcpThread>,
+    source: &ReviewSource,
     workspace: WeakEntity<Workspace>,
 ) -> Arc<dyn DiffHunkRenderer> {
     Arc::new(AgentDiffHunkRenderer {
-        thread: thread.clone(),
+        source: source.clone(),
         workspace,
     })
 }
@@ -770,7 +822,7 @@ impl DiffHunkRenderer for AgentDiffHunkRenderer {
             status,
             hunk_range,
             is_created_file,
-            &self.thread,
+            &self.source,
             editor,
             self.workspace.clone(),
             cx,
@@ -787,7 +839,7 @@ fn render_diff_hunk_controls(
     _status: &DiffHunkStatus,
     hunk_range: Range<editor::Anchor>,
     is_created_file: bool,
-    thread: &Entity<AcpThread>,
+    source: &ReviewSource,
     editor: &Entity<Editor>,
     workspace: WeakEntity<Workspace>,
     cx: &mut App,
@@ -806,14 +858,14 @@ fn render_diff_hunk_controls(
                 )
                 .on_click({
                     let editor = editor.clone();
-                    let thread = thread.clone();
+                    let source = source.clone();
                     move |_event, window, cx| {
                         editor.update(cx, |editor, cx| {
                             let snapshot = editor.buffer().read(cx).snapshot(cx);
                             reject_edits_in_ranges(
                                 editor,
                                 &snapshot,
-                                &thread,
+                                &source,
                                 vec![hunk_range.start..hunk_range.start],
                                 workspace.clone(),
                                 window,
@@ -830,14 +882,14 @@ fn render_diff_hunk_controls(
                 )
                 .on_click({
                     let editor = editor.clone();
-                    let thread = thread.clone();
+                    let source = source.clone();
                     move |_event, window, cx| {
                         editor.update(cx, |editor, cx| {
                             let snapshot = editor.buffer().read(cx).snapshot(cx);
                             keep_edits_in_ranges(
                                 editor,
                                 &snapshot,
-                                &thread,
+                                &source,
                                 vec![hunk_range.start..hunk_range.start],
                                 window,
                                 cx,
@@ -1197,11 +1249,10 @@ impl Render for AgentDiffToolbar {
                     return Empty.into_any();
                 };
 
-                let has_pending_edit_tool_use = agent_diff
-                    .read(cx)
-                    .thread
-                    .read(cx)
-                    .has_pending_edit_tool_calls();
+                let has_pending_edit_tool_use = match &agent_diff.read(cx).source {
+                    ReviewSource::Thread(thread) => thread.read(cx).has_pending_edit_tool_calls(),
+                    ReviewSource::ClaudeCode(_) => false,
+                };
 
                 if has_pending_edit_tool_use {
                     return div().px_2().child(spinner_icon).into_any();
@@ -1261,11 +1312,60 @@ pub enum EditorState {
 }
 
 struct WorkspaceThread {
-    thread: WeakEntity<AcpThread>,
-    _thread_subscriptions: (Subscription, Subscription),
+    thread: Option<WeakEntity<AcpThread>>,
+    _thread_subscriptions: Option<(Subscription, Subscription)>,
+    claude_code_log: Option<WeakEntity<ActionLog>>,
+    _claude_code_subscription: Option<Subscription>,
     singleton_editors: HashMap<WeakEntity<Buffer>, HashMap<WeakEntity<Editor>, Subscription>>,
     _settings_subscription: Subscription,
     _workspace_subscription: Option<Subscription>,
+}
+
+impl WorkspaceThread {
+    /// The native thread comes first so that a buffer both sources changed is
+    /// reviewed through the thread.
+    fn review_sources(&self) -> Vec<ReviewSource> {
+        let thread = self
+            .thread
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(ReviewSource::Thread);
+        let claude_code = self
+            .claude_code_log
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(ReviewSource::ClaudeCode);
+        thread.into_iter().chain(claude_code).collect()
+    }
+}
+
+fn source_for_buffer(
+    sources: &[ReviewSource],
+    buffer: &Entity<Buffer>,
+    cx: &App,
+) -> Option<ReviewSource> {
+    sources
+        .iter()
+        .find(|source| {
+            source
+                .action_log(cx)
+                .read(cx)
+                .changed_buffers(cx)
+                .any(|(changed, _)| changed == *buffer)
+        })
+        .cloned()
+}
+
+fn changed_buffers_across(sources: &[ReviewSource], cx: &App) -> Vec<Entity<Buffer>> {
+    let mut buffers: Vec<Entity<Buffer>> = Vec::new();
+    for source in sources {
+        for (buffer, _) in source.action_log(cx).read(cx).changed_buffers(cx) {
+            if !buffers.contains(&buffer) {
+                buffers.push(buffer);
+            }
+        }
+    }
+    buffers
 }
 
 struct AgentDiffGlobal(Entity<AgentDiff>);
@@ -1305,6 +1405,7 @@ impl AgentDiff {
             .workspace_threads
             .get(workspace)?
             .thread
+            .as_ref()?
             .upgrade()
     }
 
@@ -1331,12 +1432,54 @@ impl AgentDiff {
             }
         });
 
+        let is_new_workspace = self.ensure_workspace_entry(workspace, window, cx);
         if let Some(workspace_thread) = self.workspace_threads.get_mut(workspace) {
             // replace thread and action log subscription, but keep editors
-            workspace_thread.thread = thread.downgrade();
-            workspace_thread._thread_subscriptions = (action_log_subscription, thread_subscription);
+            workspace_thread.thread = Some(thread.downgrade());
+            workspace_thread._thread_subscriptions =
+                Some((action_log_subscription, thread_subscription));
+        }
+        if !is_new_workspace {
             self.update_reviewing_editors(workspace, window, cx);
-            return;
+        }
+    }
+
+    /// Puts the edits Claude Code made in this workspace under review next to
+    /// those of the native thread.
+    pub(crate) fn set_claude_code_log(
+        workspace: &WeakEntity<Workspace>,
+        action_log: Entity<ActionLog>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::global(cx).update(cx, |this, cx| {
+            let subscription = cx.observe_in(&action_log, window, {
+                let workspace = workspace.clone();
+                move |this, _action_log, window, cx| {
+                    this.update_reviewing_editors(&workspace, window, cx);
+                }
+            });
+            let is_new_workspace = this.ensure_workspace_entry(workspace, window, cx);
+            if let Some(workspace_thread) = this.workspace_threads.get_mut(workspace) {
+                workspace_thread.claude_code_log = Some(action_log.downgrade());
+                workspace_thread._claude_code_subscription = Some(subscription);
+            }
+            if !is_new_workspace {
+                this.update_reviewing_editors(workspace, window, cx);
+            }
+        });
+    }
+
+    /// Returns whether the entry was created, in which case the workspace's
+    /// editors are registered later and the caller must not update them.
+    fn ensure_workspace_entry(
+        &mut self,
+        workspace: &WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace_threads.contains_key(workspace) {
+            return false;
         }
 
         let settings_subscription = cx.observe_global_in::<SettingsStore>(window, {
@@ -1358,8 +1501,10 @@ impl AgentDiff {
         self.workspace_threads.insert(
             workspace.clone(),
             WorkspaceThread {
-                thread: thread.downgrade(),
-                _thread_subscriptions: (action_log_subscription, thread_subscription),
+                thread: None,
+                _thread_subscriptions: None,
+                claude_code_log: None,
+                _claude_code_subscription: None,
                 singleton_editors: HashMap::default(),
                 _settings_subscription: settings_subscription,
                 _workspace_subscription: workspace_subscription,
@@ -1372,6 +1517,7 @@ impl AgentDiff {
                 this.register_workspace(workspace, window, cx);
             }
         });
+        true
     }
 
     fn register_workspace(
@@ -1389,6 +1535,16 @@ impl AgentDiff {
             Self::register_review_action::<Reject>(workspace, Self::reject, &agent_diff);
             Self::register_review_action::<KeepAll>(workspace, Self::keep_all, &agent_diff);
             Self::register_review_action::<RejectAll>(workspace, Self::reject_all, &agent_diff);
+            Self::register_navigation_action::<GoToNextAgentHunk>(
+                workspace,
+                Direction::Next,
+                &agent_diff,
+            );
+            Self::register_navigation_action::<GoToPreviousAgentHunk>(
+                workspace,
+                Direction::Prev,
+                &agent_diff,
+            );
 
             workspace.items_of_type(cx).collect::<Vec<_>>()
         });
@@ -1408,7 +1564,7 @@ impl AgentDiff {
         workspace: &mut Workspace,
         review: impl Fn(
             &Entity<Editor>,
-            &Entity<AcpThread>,
+            &ReviewSource,
             &WeakEntity<Workspace>,
             &mut Window,
             &mut App,
@@ -1583,16 +1739,27 @@ impl AgentDiff {
             return;
         };
 
-        let Some(thread) = workspace_thread.thread.upgrade() else {
+        let sources = workspace_thread.review_sources();
+        if sources.is_empty() {
             return;
-        };
+        }
 
-        let action_log = thread.read(cx).action_log();
-        let changed_buffers = action_log.read(cx).changed_buffers(cx).collect::<Vec<_>>();
+        let mut changed_buffers: Vec<(
+            Entity<Buffer>,
+            Entity<buffer_diff::BufferDiff>,
+            ReviewSource,
+        )> = Vec::new();
+        for source in &sources {
+            for (buffer, diff_handle) in source.action_log(cx).read(cx).changed_buffers(cx) {
+                if !changed_buffers.iter().any(|(seen, _, _)| *seen == buffer) {
+                    changed_buffers.push((buffer, diff_handle, source.clone()));
+                }
+            }
+        }
 
         let mut unaffected = self.reviewing_editors.clone();
 
-        for (buffer, diff_handle) in changed_buffers {
+        for (buffer, diff_handle, source) in changed_buffers {
             if buffer.read(cx).file().is_none() {
                 continue;
             }
@@ -1621,7 +1788,7 @@ impl AgentDiff {
                 if previous_state.is_none() {
                     editor.update(cx, |editor, cx| {
                         editor.set_diff_hunk_renderer(
-                            Some(agent_diff_renderer(&thread, workspace.clone())),
+                            Some(agent_diff_renderer(&source, workspace.clone())),
                             cx,
                         );
                         editor.set_expand_all_diff_hunks(cx);
@@ -1693,22 +1860,25 @@ impl AgentDiff {
             return;
         };
 
-        let Some(WorkspaceThread { thread, .. }) =
-            self.workspace_threads.get(&workspace.downgrade())
+        let Some(workspace_thread) = self.workspace_threads.get(&workspace.downgrade()) else {
+            return;
+        };
+
+        let sources = workspace_thread.review_sources();
+        let current_buffer = editor.read(cx).buffer().read(cx).as_singleton();
+        let Some(source) = current_buffer
+            .and_then(|buffer| source_for_buffer(&sources, &buffer, cx))
+            .or_else(|| sources.into_iter().next())
         else {
             return;
         };
 
-        let Some(thread) = thread.upgrade() else {
-            return;
-        };
-
-        AgentDiffPane::deploy(thread, workspace.downgrade(), window, cx).log_err();
+        AgentDiffPane::deploy_source(source, workspace.downgrade(), window, cx).log_err();
     }
 
     fn keep_all(
         editor: &Entity<Editor>,
-        thread: &Entity<AcpThread>,
+        source: &ReviewSource,
         _workspace: &WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut App,
@@ -1718,7 +1888,7 @@ impl AgentDiff {
             keep_edits_in_ranges(
                 editor,
                 &snapshot,
-                thread,
+                source,
                 vec![editor::Anchor::Min..editor::Anchor::Max],
                 window,
                 cx,
@@ -1729,7 +1899,7 @@ impl AgentDiff {
 
     fn reject_all(
         editor: &Entity<Editor>,
-        thread: &Entity<AcpThread>,
+        source: &ReviewSource,
         workspace: &WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut App,
@@ -1739,7 +1909,7 @@ impl AgentDiff {
             reject_edits_in_ranges(
                 editor,
                 &snapshot,
-                thread,
+                source,
                 vec![editor::Anchor::Min..editor::Anchor::Max],
                 workspace.clone(),
                 window,
@@ -1751,28 +1921,28 @@ impl AgentDiff {
 
     fn keep(
         editor: &Entity<Editor>,
-        thread: &Entity<AcpThread>,
+        source: &ReviewSource,
         _workspace: &WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut App,
     ) -> PostReviewState {
         editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
-            keep_edits_in_selection(editor, &snapshot, thread, window, cx);
+            keep_edits_in_selection(editor, &snapshot, source, window, cx);
             Self::post_review_state(&snapshot)
         })
     }
 
     fn reject(
         editor: &Entity<Editor>,
-        thread: &Entity<AcpThread>,
+        source: &ReviewSource,
         workspace: &WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut App,
     ) -> PostReviewState {
         editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
-            reject_edits_in_selection(editor, &snapshot, thread, workspace.clone(), window, cx);
+            reject_edits_in_selection(editor, &snapshot, source, workspace.clone(), window, cx);
             Self::post_review_state(&snapshot)
         })
     }
@@ -1786,12 +1956,138 @@ impl AgentDiff {
         PostReviewState::AllReviewed
     }
 
+    fn register_navigation_action<T: Action>(
+        workspace: &mut Workspace,
+        direction: Direction,
+        this: &Entity<AgentDiff>,
+    ) {
+        let this = this.clone();
+        workspace.register_action(move |workspace, _: &T, window, cx| {
+            let task = this.update(cx, |this, cx| {
+                this.go_to_agent_hunk(workspace, direction, window, cx)
+            });
+
+            if let Some(task) = task {
+                task.detach_and_log_err(cx);
+            } else {
+                cx.propagate();
+            }
+        });
+    }
+
+    fn go_to_agent_hunk(
+        &mut self,
+        workspace: &mut Workspace,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let active_item = workspace.active_item(cx)?;
+        let editor = active_item.act_as::<Editor>(cx)?;
+
+        if !matches!(
+            self.editor_state(&editor.downgrade()),
+            EditorState::Reviewing
+        ) {
+            return None;
+        }
+
+        let sources = self
+            .workspace_threads
+            .get(&workspace.weak_handle())?
+            .review_sources();
+
+        let has_hunk_in_direction = editor.update(cx, |editor, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let position = editor
+                .selections
+                .newest::<Point>(&editor.display_snapshot(cx))
+                .head();
+            let found = match direction {
+                Direction::Next => snapshot
+                    .buffer_snapshot()
+                    .diff_hunks_in_range(position..snapshot.buffer_snapshot().max_point())
+                    .any(|hunk| hunk.row_range.start.0 > position.row),
+                Direction::Prev => snapshot.buffer_snapshot().diff_hunk_before(position).is_some(),
+            };
+            if found {
+                editor.go_to_hunk_before_or_after_position(
+                    &snapshot, position, direction, false, window, cx,
+                );
+            }
+            found
+        });
+        if has_hunk_in_direction {
+            return Some(Task::ready(Ok(())));
+        }
+
+        let current_buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+        let changed_buffers = changed_buffers_across(&sources, cx);
+        let current_index = changed_buffers
+            .iter()
+            .position(|buffer| *buffer == current_buffer)?;
+        let changed_buffer_count = changed_buffers.len();
+        let target_index = match direction {
+            Direction::Next => (current_index + 1) % changed_buffer_count,
+            Direction::Prev => (current_index + changed_buffer_count - 1) % changed_buffer_count,
+        };
+
+        if target_index == current_index {
+            editor.update(cx, |editor, cx| {
+                let snapshot = editor.snapshot(window, cx);
+                let position = editor
+                    .selections
+                    .newest::<Point>(&editor.display_snapshot(cx))
+                    .head();
+                editor.go_to_hunk_before_or_after_position(
+                    &snapshot, position, direction, true, window, cx,
+                );
+            });
+            return Some(Task::ready(Ok(())));
+        }
+
+        let path = changed_buffers
+            .get(target_index)?
+            .read(cx)
+            .project_path(cx)?;
+        let open_task = workspace.open_path(path, None, true, window, cx);
+        Some(cx.spawn_in(window, async move |_, cx| {
+            let item = open_task.await?;
+            cx.update(|window, cx| {
+                let Some(editor) = item.act_as::<Editor>(cx) else {
+                    return;
+                };
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+                    let row = match direction {
+                        Direction::Next => snapshot
+                            .buffer_snapshot()
+                            .diff_hunks()
+                            .next()
+                            .map(|hunk| hunk.row_range.start),
+                        Direction::Prev => snapshot.buffer_snapshot().diff_hunk_before(Point::MAX),
+                    };
+                    if let Some(row) = row {
+                        let destination = Point::new(row.0, 0);
+                        editor.change_selections(
+                            SelectionEffects::scroll(Autoscroll::center()),
+                            window,
+                            cx,
+                            |selections| selections.select_ranges([destination..destination]),
+                        );
+                    }
+                });
+            })?;
+            Ok(())
+        }))
+    }
+
     fn review_in_active_editor(
         &mut self,
         workspace: &mut Workspace,
         review: impl Fn(
             &Entity<Editor>,
-            &Entity<AcpThread>,
+            &ReviewSource,
             &WeakEntity<Workspace>,
             &mut Window,
             &mut App,
@@ -1809,25 +2105,26 @@ impl AgentDiff {
             return None;
         }
 
-        let WorkspaceThread { thread, .. } =
-            self.workspace_threads.get(&workspace.weak_handle())?;
+        let sources = self
+            .workspace_threads
+            .get(&workspace.weak_handle())?
+            .review_sources();
+        let source = {
+            let current_buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+            source_for_buffer(&sources, &current_buffer, cx)?
+        };
 
-        let thread = thread.upgrade()?;
-
-        let review_result = review(&editor, &thread, &workspace.weak_handle(), window, cx);
+        let review_result = review(&editor, &source, &workspace.weak_handle(), window, cx);
 
         if matches!(review_result, PostReviewState::AllReviewed)
             && let Some(curr_buffer) = editor.read(cx).buffer().read(cx).as_singleton()
         {
-            let changed_buffers = thread.read(cx).action_log().read(cx).changed_buffers(cx);
-
-            let mut keys = changed_buffers.map(|(buffer, _)| buffer);
+            let mut keys = changed_buffers_across(&sources, cx).into_iter();
             keys.find(|k| *k == curr_buffer);
             let next_project_path = keys
                 .next()
                 .filter(|k| *k != curr_buffer)
                 .and_then(|after| after.read(cx).project_path(cx));
-            drop(keys);
 
             if let Some(path) = next_project_path {
                 let task = workspace.open_path(path, None, true, window, cx);
@@ -1918,7 +2215,12 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let agent_diff = cx.new_window_entity(|window, cx| {
-            AgentDiffPane::new(thread.clone(), workspace.downgrade(), window, cx)
+            AgentDiffPane::new(
+                ReviewSource::Thread(thread.clone()),
+                workspace.downgrade(),
+                window,
+                cx,
+            )
         });
         let editor = agent_diff.read_with(cx, |diff, cx| diff.editor.read(cx).rhs_editor().clone());
 
@@ -2012,7 +2314,7 @@ mod tests {
                 keep_edits_in_ranges(
                     editor,
                     &snapshot,
-                    &thread,
+                    &ReviewSource::Thread(thread.clone()),
                     vec![position..position],
                     window,
                     cx,
@@ -2270,7 +2572,7 @@ mod tests {
             keep_edits_in_ranges(
                 editor,
                 &snapshot,
-                &thread,
+                &ReviewSource::Thread(thread.clone()),
                 vec![position..position],
                 window,
                 cx,
@@ -2341,6 +2643,168 @@ mod tests {
             diff_toolbar.read_with(cx, |toolbar, cx| toolbar.location(cx)),
             ToolbarItemLocation::Hidden
         );
+    }
+
+    #[gpui::test]
+    async fn test_go_to_agent_hunk_across_buffers(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            language_model::init(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                "file1": "abc\ndef\nghi\njkl\nmno\npqr\nstu",
+                "file2": "abc\ndef\nghi",
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path1 = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+        let buffer_path2 = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file2", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread = cx
+            .update(|_, cx| {
+                connection.clone().new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+        cx.update(|window, cx| {
+            AgentDiff::set_active_thread(&workspace.downgrade(), thread.clone(), window, cx)
+        });
+
+        let buffer1 = project
+            .update(cx, |project, cx| {
+                project.open_buffer(buffer_path1.clone(), cx)
+            })
+            .await
+            .unwrap();
+        let buffer2 = project
+            .update(cx, |project, cx| {
+                project.open_buffer(buffer_path2.clone(), cx)
+            })
+            .await
+            .unwrap();
+        let editor1 = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer1.clone(), Some(project.clone()), window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor1.clone()), None, true, window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer1.clone(), cx));
+            buffer1.update(cx, |buffer, cx| {
+                buffer
+                    .edit(
+                        [
+                            (Point::new(1, 1)..Point::new(1, 2), "E"),
+                            (Point::new(5, 1)..Point::new(5, 2), "Q"),
+                        ],
+                        None,
+                        cx,
+                    )
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer1.clone(), cx));
+
+            action_log.update(cx, |log, cx| log.buffer_read(buffer2.clone(), cx));
+            buffer2.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(2, 1)..Point::new(2, 2), "H")], None, cx)
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer2.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        let cursor_row = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor
+                .update(cx, |editor, cx| {
+                    editor
+                        .selections
+                        .newest::<Point>(&editor.display_snapshot(cx))
+                })
+                .head()
+                .row
+        };
+        let hunk_rows = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .map(|hunk| hunk.row_range.start.0)
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        let rows1 = hunk_rows(&editor1, cx);
+        assert_eq!(rows1.len(), 2);
+        assert_eq!(cursor_row(&editor1, cx), rows1[0]);
+
+        workspace.update(cx, |_, cx| cx.dispatch_action(&GoToNextAgentHunk));
+        cx.run_until_parked();
+        assert_eq!(cursor_row(&editor1, cx), rows1[1]);
+
+        workspace.update(cx, |_, cx| cx.dispatch_action(&GoToNextAgentHunk));
+        cx.run_until_parked();
+        let editor2 = workspace.update(cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx).unwrap()
+        });
+        assert_eq!(
+            editor2
+                .read_with(cx, |editor, cx| editor.active_project_path(cx))
+                .unwrap(),
+            buffer_path2
+        );
+        let rows2 = hunk_rows(&editor2, cx);
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(cursor_row(&editor2, cx), rows2[0]);
+
+        workspace.update(cx, |_, cx| cx.dispatch_action(&GoToPreviousAgentHunk));
+        cx.run_until_parked();
+        let active_editor = workspace.update(cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx).unwrap()
+        });
+        assert_eq!(active_editor.entity_id(), editor1.entity_id());
+        assert_eq!(cursor_row(&editor1, cx), rows1[1]);
+
+        workspace.update(cx, |_, cx| cx.dispatch_action(&GoToPreviousAgentHunk));
+        cx.run_until_parked();
+        assert_eq!(cursor_row(&editor1, cx), rows1[0]);
     }
 
     fn override_toolbar_agent_review_setting(active: bool, cx: &mut VisualTestContext) {

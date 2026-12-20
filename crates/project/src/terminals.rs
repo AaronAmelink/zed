@@ -173,6 +173,9 @@ impl Project {
                     let to_run =
                         (!activation_script.is_empty()).then(|| format_to_run(&spawn_task));
                     env.extend(spawn_task.env);
+                    if !is_via_remote {
+                        terminal::insert_claude_bridge_env(&mut env, cx.entity_id().as_u64(), cx);
+                    }
                     match remote_client {
                         Some(remote_client) => match activation_script.clone() {
                             activation_script if !activation_script.is_empty() => {
@@ -431,6 +434,9 @@ impl Project {
                     })?
                     .await;
             }
+            project.update(cx, |_, cx| {
+                terminal::insert_claude_bridge_env(&mut env, cx.entity_id().as_u64(), cx)
+            })?;
             let builder = project
                 .update(cx, move |_, cx| {
                     TerminalBuilder::new(

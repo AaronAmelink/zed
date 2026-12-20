@@ -469,6 +469,7 @@ struct SerializedActiveThread {
 }
 
 pub fn init(cx: &mut App) {
+    crate::floating_agent::init(cx);
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace

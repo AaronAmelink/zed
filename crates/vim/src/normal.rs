@@ -6,6 +6,7 @@ pub(crate) mod mark;
 pub(crate) mod paste;
 pub(crate) mod repeat;
 mod scroll;
+mod send_to_agent;
 pub(crate) mod search;
 pub mod substitute;
 mod toggle_comments;
@@ -126,6 +127,7 @@ pub(crate) fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
     Vim::action(editor, cx, Vim::convert_to_rot47);
     Vim::action(editor, cx, Vim::yank_line);
     Vim::action(editor, cx, Vim::yank_to_end_of_line);
+    send_to_agent::register(editor, cx);
     Vim::action(editor, cx, Vim::toggle_comments);
     Vim::action(editor, cx, Vim::toggle_block_comments);
     Vim::action(editor, cx, Vim::paste);
@@ -476,6 +478,9 @@ impl Vim {
                 window,
                 cx,
             ),
+            Some(Operator::SendToAgent) => {
+                self.send_to_agent_motion(motion, times, forced_motion, window, cx)
+            }
             Some(Operator::ToggleComments) => {
                 self.toggle_comments_motion(motion, times, forced_motion, window, cx)
             }
@@ -548,6 +553,9 @@ impl Vim {
                     waiting_operator = Some(Operator::AddSurrounds {
                         target: Some(SurroundsType::Object(object, around)),
                     });
+                }
+                Some(Operator::SendToAgent) => {
+                    self.send_to_agent_object(object, around, times, window, cx)
                 }
                 Some(Operator::ToggleComments) => {
                     self.toggle_comments_object(object, around, times, window, cx)

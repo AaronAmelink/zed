@@ -9,7 +9,14 @@ use gpui::{
 use language::Point;
 use project::{Project, ProjectPath, git_store::GitStoreEvent};
 use time::{OffsetDateTime, UtcOffset};
-use workspace::{HideStatusItem, StatusItemView, Workspace, item::ItemHandle, ui::prelude::*};
+use workspace::{
+    HideStatusItem, StatusItemView, Workspace,
+    item::ItemHandle,
+    statusline_segments::{
+        SegmentTone, StatuslineSegment, StatuslineSegmentHandle, build_statusline_segments,
+    },
+    ui::{Tooltip, prelude::*},
+};
 
 use crate::mode_indicator::{ModeIndicator, ModeSegment};
 
@@ -29,7 +36,8 @@ pub fn statusline_items(
     let mode_indicator = cx.new(|cx| ModeIndicator::new(window, cx));
     let project = workspace.project().clone();
     let left = cx.new(|cx| StatuslineLeft::new(mode_indicator.clone(), project.clone(), cx));
-    let right = cx.new(|cx| StatuslineRight::new(mode_indicator, project, cx));
+    let segments = build_statusline_segments(workspace, window, cx);
+    let right = cx.new(|cx| StatuslineRight::new(mode_indicator, project, segments, cx));
     (left, right)
 }
 
@@ -71,6 +79,44 @@ fn section_label(text: impl Into<SharedString>, color: Hsla) -> Label {
     Label::new(text)
         .size(LabelSize::Small)
         .color(Color::Custom(color))
+}
+
+fn segment_color(tone: SegmentTone, cx: &App) -> Hsla {
+    let colors = cx.theme().colors();
+    let status_colors = cx.theme().status();
+    match tone {
+        SegmentTone::Dim => colors.text_muted,
+        SegmentTone::Normal => colors.text,
+        SegmentTone::Active => colors.text_accent,
+        SegmentTone::Attention => status_colors.warning,
+        SegmentTone::Error => status_colors.error,
+    }
+}
+
+fn render_segment(index: usize, segment: StatuslineSegment, cx: &App) -> Section {
+    let color = segment_color(segment.tone, cx);
+    let StatuslineSegment {
+        text,
+        tooltip,
+        on_click,
+        ..
+    } = segment;
+    let content = h_flex()
+        .id(("statusline-segment", index))
+        .child(section_label(text, color))
+        .when_some(on_click, |element, on_click| {
+            element
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_click(window, cx))
+        })
+        .when_some(tooltip, |element, tooltip| {
+            element.tooltip(Tooltip::text(tooltip))
+        })
+        .into_any_element();
+    Section {
+        content,
+        background: cx.theme().colors().element_background,
+    }
 }
 
 fn render_section(section: Section) -> AnyElement {
@@ -267,6 +313,7 @@ pub struct StatuslineRight {
     project: Entity<Project>,
     active_file: Option<ProjectPath>,
     cursor: Option<CursorLocation>,
+    segments: Vec<StatuslineSegmentHandle>,
     clock: SharedString,
     _observe_active_editor: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -277,9 +324,10 @@ impl StatuslineRight {
     fn new(
         mode_indicator: Entity<ModeIndicator>,
         project: Entity<Project>,
+        segments: Vec<StatuslineSegmentHandle>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe(&mode_indicator, |_, _, cx| cx.notify()),
             cx.subscribe(&project, |_, _, event, cx| {
                 if let project::Event::DiagnosticsUpdated { .. } = event {
@@ -287,6 +335,16 @@ impl StatuslineRight {
                 }
             }),
         ];
+        let this = cx.weak_entity();
+        for segment in &segments {
+            let this = this.clone();
+            subscriptions.push(segment.observe(
+                move |cx| {
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                },
+                cx,
+            ));
+        }
         let clock_task = cx.spawn(async move |this, cx| {
             loop {
                 let now = local_now();
@@ -310,6 +368,7 @@ impl StatuslineRight {
             project,
             active_file: None,
             cursor: None,
+            segments,
             clock: format_clock(local_now()),
             _observe_active_editor: None,
             _subscriptions: subscriptions,
@@ -363,6 +422,11 @@ impl Render for StatuslineRight {
             .unwrap_or_default();
 
         let mut sections = Vec::new();
+        for (index, segment) in self.segments.iter().enumerate() {
+            if let Some(segment) = segment.segment(cx) {
+                sections.push(render_segment(index, segment, cx));
+            }
+        }
         if let Some(cursor) = self.cursor {
             sections.push(Section {
                 content: section_label(

@@ -2,13 +2,14 @@ use crate::{
     CloseSplit, Pane, SaveIntent, SplitDirection, TabBarSettings, Workspace,
     item::{ClosePosition, ItemHandle, ItemSettings, ShowCloseButton, TabContentParams},
     move_item,
-    pane::{render_item_indicator, tab_details},
+    pane::tab_details,
+    pending_edits::render_tab_indicator,
 };
 use collections::HashSet;
 use gpui::{AnyElement, App, Context, Entity, EntityId, Focusable as _, Window};
 use project::ProjectPath;
 use settings::Settings as _;
-use ui::{IconButtonShape, Indicator, Tab, TabBar, TabPosition, prelude::*};
+use ui::{IconButtonShape, Tab, TabBar, TabPosition, prelude::*};
 use util::ResultExt as _;
 
 /// One entry in the shared tab bar. A file open in several splits is a single
@@ -348,7 +349,7 @@ impl Workspace {
                             cx.stop_propagation();
                         }
                     })
-                    .start_slot::<Indicator>(render_item_indicator(tab.item.boxed_clone(), cx))
+                    .start_slot::<AnyElement>(render_tab_indicator(tab.item.boxed_clone(), cx))
                     .when_some(close_button, |tab, close_button| tab.end_slot(close_button))
                     .child(h_flex().gap_1().children(icon).child(label))
                     .into_any_element()

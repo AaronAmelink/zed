@@ -636,6 +636,8 @@
     "context": "Workspace",
     "bindings": {
       "alt-/": "which_key::ShowPendingBindings",
+      "ctrl-alt-q": "agent::ToggleFloatingAgent",
+      "ctrl-alt-c": "claude_code::QuickPrompt",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's
       // "Focus Next/Previous Part". `ctrl-f6` mirrors `f6` so region navigation

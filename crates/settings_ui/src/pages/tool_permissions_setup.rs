@@ -1416,6 +1416,8 @@ mod tests {
             "list_agents_and_models",
             "list_directory",
             "open",
+            // Opens already-found locations in a multibuffer; never modifies files.
+            "open_locations",
             "read_file",
             "rename_symbol",
             "thinking",

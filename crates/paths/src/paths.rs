@@ -60,10 +60,14 @@ static CURRENT_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The resolved config directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
-/// On macOS, this is `~/.config/zed`.
-/// On Linux/FreeBSD, this is `$XDG_CONFIG_HOME/zed`.
-/// On Windows, this is `%APPDATA%\Zed`.
+/// On macOS, this is `~/.config/zed-custom`.
+/// On Linux/FreeBSD, this is `$XDG_CONFIG_HOME/zed-custom`.
+/// On Windows, this is `%APPDATA%\zed-custom`.
 static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// This fork reads its config from its own directory so it doesn't share
+/// settings, keymaps, and themes with an installed upstream Zed.
+const CONFIG_DIR_NAME: &str = "zed-custom";
 
 /// Returns the relative path to the zed_server directory on the ssh host.
 pub fn remote_server_dir_relative() -> &'static RelPath {
@@ -126,16 +130,16 @@ pub fn config_dir() -> &'static PathBuf {
         } else if cfg!(target_os = "windows") {
             dirs::config_dir()
                 .expect("failed to determine RoamingAppData directory")
-                .join(APP_NAME)
+                .join(CONFIG_DIR_NAME)
         } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
             if let Ok(flatpak_xdg_config) = std::env::var("FLATPAK_XDG_CONFIG_HOME") {
                 flatpak_xdg_config.into()
             } else {
                 dirs::config_dir().expect("failed to determine XDG_CONFIG_HOME directory")
             }
-            .join(APP_NAME_LOWERCASE)
+            .join(CONFIG_DIR_NAME)
         } else {
-            home_dir().join(".config").join(APP_NAME_LOWERCASE)
+            home_dir().join(".config").join(CONFIG_DIR_NAME)
         }
     })
 }
