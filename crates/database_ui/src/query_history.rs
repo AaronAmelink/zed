@@ -99,7 +99,7 @@ impl QueryHistoryDb {
                             WHERE project = ? AND connection = ? AND id <= (
                                 SELECT id FROM database_query_history
                                 WHERE project = ? AND connection = ?
-                                ORDER BY id DESC LIMIT 1 OFFSET ?
+                                ORDER BY id DESC LIMIT ?, 1
                             )
                         ))?((
                             project.clone(),
