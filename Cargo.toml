@@ -48,6 +48,8 @@ members = [
     "crates/credentials_provider",
     "crates/dap",
     "crates/dap_adapters",
+    "crates/database_client",
+    "crates/database_ui",
     "crates/db",
     "crates/debug_adapter_extension",
     "crates/debugger_tools",
@@ -319,6 +321,8 @@ crates_io_client = { path = "tooling/crates_io_client" }
 credentials_provider = { path = "crates/credentials_provider" }
 dap = { path = "crates/dap" }
 dap_adapters = { path = "crates/dap_adapters" }
+database_client = { path = "crates/database_client" }
+database_ui = { path = "crates/database_ui" }
 db = { path = "crates/db" }
 debug_adapter_extension = { path = "crates/debug_adapter_extension" }
 debugger_tools = { path = "crates/debugger_tools" }
@@ -594,6 +598,7 @@ cpal = "0.18.2"
 crash-handler = "0.8"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 crossbeam-queue = "0.3.12"
+csv = "1.3"
 ctor = "1.0.12"
 dap-types = { git = "https://github.com/zed-industries/dap-types", rev = "1b461b310481d01e02b2603c16d7144b926339f8" }
 dashmap = "6.0"
@@ -673,6 +678,7 @@ merman = { version = "=0.12.2", default-features = false }
 mime = "0.3.17"
 minidumper = "0.11"
 moka = { version = "0.12.10", features = ["sync"] }
+mongodb = { version = "3.10", default-features = false, features = ["bson-2", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
 nanoid = "0.4"
 nbformat = "3.0.0"
 nix = "0.30"
@@ -786,6 +792,7 @@ slotmap = "1.0.6"
 smallvec = { version = "1.6", features = ["union", "const_new"] }
 smol = "2.0"
 sqlformat = "0.2"
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 sqlx = { version = "0.8", default-features = false }
 stacksafe = "1.0"
 streaming-iterator = "0.1"

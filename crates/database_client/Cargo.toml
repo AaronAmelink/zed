@@ -1,0 +1,34 @@
+[package]
+name = "database_client"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/database_client.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+aws-config = { workspace = true, features = ["default-https-client"] }
+aws-sdk-s3 = { workspace = true, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
+csv.workspace = true
+futures.workspace = true
+log.workspace = true
+mongodb.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_lenient.workspace = true
+sqlparser = { workspace = true, features = ["visitor"] }
+sqlx = { workspace = true, features = ["mysql", "postgres", "runtime-tokio", "sqlite", "tls-rustls-ring-webpki"] }
+tokio = { workspace = true, features = ["sync", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

@@ -6,7 +6,8 @@
 //! It's designed to contain core logic of operations without relying on `TabularDataPreviewPane`, context or window handles.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
+    ops::Range,
     sync::Arc,
 };
 
@@ -31,6 +32,8 @@ pub(crate) struct TableDataEngine {
     pub applied_sorting: Option<AppliedSorting>,
     d2d_mapping: DisplayToDataMapping,
     pub contents: Arc<TableLikeContent>,
+    /// Rows at the end of the contents that sorting and filtering leave where they are.
+    pub trailing_rows: usize,
 }
 
 impl TableDataEngine {
@@ -52,6 +55,7 @@ impl TableDataEngine {
             self.applied_sorting = None;
         }
         self.contents = Arc::new(contents);
+        self.trailing_rows = 0;
         // The previous mapping can reference rows removed by an edit. Keep it empty
         // until the background filter/sort task builds a mapping for the new contents.
         self.d2d_mapping = DisplayToDataMapping::default();
@@ -64,6 +68,22 @@ impl TableDataEngine {
 
     pub(crate) fn set_d2d_mapping(&mut self, mapping: DisplayToDataMapping) {
         self.d2d_mapping = mapping;
+    }
+
+    pub(crate) fn d2d_mapping_mut(&mut self) -> &mut DisplayToDataMapping {
+        &mut self.d2d_mapping
+    }
+
+    /// The contents that sorting and filtering apply to.
+    pub(crate) fn sortable_contents(&self) -> Arc<TableLikeContent> {
+        if self.trailing_rows == 0 {
+            return self.contents.clone();
+        }
+        let mut contents = (*self.contents).clone();
+        contents
+            .rows
+            .truncate(contents.rows.len().saturating_sub(self.trailing_rows));
+        Arc::new(contents)
     }
 
     /// Recomputes the unique filter entries for every column from the current table data.
@@ -141,6 +161,35 @@ impl DisplayToDataMapping {
 
     fn apply_filtering(&mut self, filter_stack: &FilterStack, rows: &[TableRow<TableCell>]) {
         self.retained_rows = retain_rows(rows, filter_stack, None);
+    }
+
+    /// Replaces the rows shown below the sorted ones with the data rows in `rows`.
+    pub(crate) fn set_trailing_rows(&mut self, rows: Range<usize>) {
+        self.sorted_rows.retain(|row| row.0 < rows.start);
+        self.retained_rows.retain(|row| row.0 < rows.start);
+        self.sorted_rows.extend(rows.clone().map(DataRow));
+        self.retained_rows.extend(rows.map(DataRow));
+        self.merge_mappings();
+    }
+
+    /// Drops the rows in `removed` and renumbers the rows after them, keeping their order.
+    pub(crate) fn remove_rows(&mut self, removed: &BTreeSet<usize>) {
+        let renumber = |row: DataRow| {
+            (!removed.contains(&row.0)).then(|| DataRow(row.0 - removed.range(..row.0).count()))
+        };
+        self.sorted_rows = self
+            .sorted_rows
+            .iter()
+            .copied()
+            .filter_map(renumber)
+            .collect();
+        self.retained_rows = self
+            .retained_rows
+            .iter()
+            .copied()
+            .filter_map(renumber)
+            .collect();
+        self.merge_mappings();
     }
 
     /// Merges pre-computed sorting and filtering into the final display mapping

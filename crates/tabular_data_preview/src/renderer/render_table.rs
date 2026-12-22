@@ -4,7 +4,7 @@ use std::ops::Range;
 use ui::{ColumnWidthConfig, ResizableColumnsState, Table, UncheckedTableRow, div, prelude::*};
 
 use crate::{
-    TableView,
+    Highlight, TableView,
     settings::RowRenderMechanism,
     types::{AnyColumn, DataCellId, DisplayCellId, DisplayRow},
 };
@@ -112,7 +112,20 @@ impl TableView {
             .and_then(|selection| selection.display_bounds(this.engine.d2d_mapping()));
 
         let mut elements = Vec::with_capacity(cols);
-        elements.push(this.create_row_identifier_cell(display_row, data_row, cx)?);
+        let row_identifier = this.create_row_identifier_cell(display_row, data_row, cx)?;
+        let row_background = this
+            .highlights
+            .rows
+            .get(&data_row.0)
+            .and_then(|highlight| highlight_background(*highlight, cx));
+        elements.push(match row_background {
+            Some(color) => div()
+                .size_full()
+                .bg(color)
+                .child(row_identifier)
+                .into_any_element(),
+            None => row_identifier,
+        });
 
         // Remaining columns: actual table data
         for col in (0..this.engine.contents.number_of_cols).map(AnyColumn) {
@@ -136,16 +149,29 @@ impl TableView {
                 .as_ref()
                 .is_some_and(|selection| selection.focus == data_cell_id);
 
+            let row_highlight = this.highlights.rows.get(&data_row.0).copied();
+            let cell_highlight = this.highlights.cells.get(&(data_row.0, col.0)).copied();
+            let has_highlight =
+                |highlight| row_highlight == Some(highlight) || cell_highlight == Some(highlight);
+
             let cell_bg = if is_focus_cell {
                 Some(cx.theme().colors().element_selected)
             } else if is_in_selection {
                 Some(cx.theme().colors().element_hover)
             } else {
-                None
+                cell_highlight
+                    .and_then(|highlight| highlight_background(highlight, cx))
+                    .or_else(|| {
+                        row_highlight.and_then(|highlight| highlight_background(highlight, cx))
+                    })
             };
 
             let cell = div()
                 .size_full()
+                .when(has_highlight(Highlight::Deleted), |div| div.line_through())
+                .when(has_highlight(Highlight::Placeholder), |div| {
+                    div.text_color(cx.theme().colors().text_muted)
+                })
                 .when(
                     !this.settings.multiline_cells_effectively_enabled(),
                     |div| {
@@ -188,5 +214,15 @@ impl TableView {
         }
 
         Some(elements)
+    }
+}
+
+fn highlight_background(highlight: Highlight, cx: &App) -> Option<Hsla> {
+    let status = cx.theme().status();
+    match highlight {
+        Highlight::Modified => Some(status.modified_background),
+        Highlight::Created => Some(status.created_background),
+        Highlight::Deleted => Some(status.deleted_background),
+        Highlight::Placeholder => None,
     }
 }

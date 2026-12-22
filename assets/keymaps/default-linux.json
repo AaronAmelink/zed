@@ -1726,4 +1726,69 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    "context": "DatabasePanel",
+    "bindings": {
+      "left": "database::CollapseSelectedEntry",
+      "right": "database::ExpandSelectedEntry",
+      "escape": "database::ToggleFocus",
+    },
+  },
+  {
+    "context": "DatabaseQuery > Editor",
+    "bindings": {
+      "ctrl-enter": "database::RunQuery",
+      "alt-shift-h": "database::OpenQueryHistory",
+    },
+  },
+  {
+    "context": "(DatabaseQuery || DatabaseResults) && running",
+    "bindings": {
+      "ctrl-.": "database::CancelQuery",
+    },
+  },
+  {
+    "context": "DatabaseResults > TableView",
+    "bindings": {
+      "ctrl-c": "database::CopyCells",
+      "ctrl-shift-c": "database::CopyRows",
+      "enter": "database::EditCell",
+      "f2": "database::EditCell",
+      "insert": "database::NewRow",
+      "ctrl-d": "database::DuplicateRow",
+      "delete": "database::DeleteRows",
+      "ctrl-z": "database::UndoChange",
+      "ctrl-shift-z": "database::RedoChange",
+      "ctrl-y": "database::RedoChange",
+      "ctrl-shift-delete": "database::DiscardChanges",
+      "f12": "database::FollowForeignKey",
+      "ctrl-alt-m": "database::LoadMoreRows",
+      "ctrl-alt-e": "database::ExportResults",
+      "ctrl-alt-y": "database::CopyResultsAs",
+    },
+  },
+  {
+    "context": "DatabaseConnectionForm",
+    "bindings": {
+      "ctrl-t": "database::TestConnection",
+    },
+  },
+  {
+    "context": "DatabaseConnectionForm > Editor",
+    "bindings": {
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious",
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "ctrl-t": "database::TestConnection",
+    },
+  },
+  {
+    "context": "DatabaseCellEditor > Editor",
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "ctrl-shift-delete": "database::SaveNull",
+    },
+  },
 ]

@@ -1,0 +1,122 @@
+//! Runs the statement of a truncated result again with a higher row limit.
+
+use std::{sync::Arc, time::Instant};
+
+use database_client::{MAX_QUERY_ROWS, QueryOutput, QuerySession, can_rerun};
+use gpui::{Context, Window};
+use gpui_tokio::Tokio;
+use util::ResultExt as _;
+
+use super::{ResultsStatus, ResultsView, shared_rows, summary, table_contents, table_rows};
+use crate::{LoadMoreRows, query_history, staged_changes::StagedChanges};
+
+impl ResultsView {
+    fn load_more_obstacle(&self) -> Option<&'static str> {
+        if !self.truncated {
+            Some("All rows of this result are loaded")
+        } else if !can_rerun(self.connection.kind, &self.statement) {
+            Some("Only a single statement that just reads can be run again for more rows")
+        } else if self.is_size_limited {
+            Some("The result reached the size limit, so no more rows can be loaded")
+        } else if !self.staged.is_empty() {
+            Some("Save or discard the unsaved changes before loading more rows")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn can_load_more(&self) -> bool {
+        self.task.is_none() && self.load_more_obstacle().is_none()
+    }
+
+    pub(super) fn load_more(
+        &mut self,
+        _: &LoadMoreRows,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_occupied(cx) {
+            return;
+        }
+        if let Some(obstacle) = self.load_more_obstacle() {
+            self.report(obstacle, cx);
+            return;
+        }
+        let session = if self.needs_own_session {
+            Arc::new(QuerySession::default())
+        } else {
+            self.connection.session.session.clone()
+        };
+        if let Err(error) = self.claim_session(session.clone(), "Loading more rows…", cx) {
+            self.report_error(&error, cx);
+            return;
+        }
+        let row_limit = self.row_limit + MAX_QUERY_ROWS;
+        let client = self.connection.client.clone();
+        let statement = self.statement.clone();
+        let started_at = Instant::now();
+        let output = Tokio::spawn_result(cx, async move {
+            client.run_with_limit(&session, &statement, row_limit).await
+        });
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let output = output.await;
+            this.update(cx, |this, cx| {
+                this.task = None;
+                this.release_session(cx);
+                let elapsed = started_at.elapsed();
+                let outcome = match output {
+                    Ok(output) => {
+                        this.show_reloaded(output, row_limit, elapsed, cx);
+                        this.summary.to_string()
+                    }
+                    Err(error) => {
+                        this.report_error(&error, cx);
+                        format!("failed: {}", crate::error_message(&error))
+                    }
+                };
+                query_history::record(
+                    this.connection.id.clone(),
+                    this.statement.clone(),
+                    elapsed,
+                    outcome,
+                    cx,
+                );
+            })
+            .log_err();
+        }));
+    }
+
+    fn show_reloaded(
+        &mut self,
+        mut output: QueryOutput,
+        row_limit: usize,
+        elapsed: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
+        // Only a session of its own was lost if that one had to be reset.
+        let lost_shared_session = output.session_reset && !self.needs_own_session;
+        self.needs_own_session |= output.session_reset;
+        output.session_reset = lost_shared_session;
+        self.summary = summary(&output, elapsed, row_limit).into();
+        self.truncated = output.truncated;
+        self.is_size_limited = output.truncated && output.rows.len() < row_limit;
+        self.row_limit = row_limit;
+        self.rows = shared_rows(output.rows);
+        self.document_ids = output.document_ids;
+        self.staged = StagedChanges::new(self.rows.len());
+        self.shown_edits.clear();
+        // A result without rows may come without column names.
+        if output.columns == self.columns || self.rows.is_empty() {
+            let rows = table_rows(&self.rows, self.columns.len());
+            self.table
+                .update(cx, |table, cx| table.replace_rows(rows, cx));
+        } else {
+            self.columns = output.columns;
+            let contents = table_contents(&self.columns, &self.rows);
+            self.table
+                .update(cx, |table, cx| table.set_contents(contents, cx));
+        }
+        self.status = ResultsStatus::Idle;
+        cx.notify();
+    }
+}

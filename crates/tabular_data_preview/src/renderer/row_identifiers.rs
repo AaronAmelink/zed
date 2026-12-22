@@ -178,7 +178,9 @@ impl TableView {
             .flex()
             .px_1()
             .border_color(cx.theme().colors().border_variant)
-            .bg(cx.theme().colors().panel_background)
+            .when(!self.highlights.rows.contains_key(&data_row.0), |cell| {
+                cell.bg(cx.theme().colors().panel_background)
+            })
             .h_full()
             .text_color(cx.theme().colors().text_muted)
             .justify_center()

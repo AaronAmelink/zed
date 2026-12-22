@@ -8,8 +8,9 @@
 //! other producer (e.g. a database result set).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ops::RangeInclusive,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -19,15 +20,36 @@ use gpui::{
 };
 use ui::{
     AbsoluteLength, ResizableColumnsState, SharedString, TableInteractionState,
-    TableResizeBehavior, prelude::*,
+    TableResizeBehavior, prelude::*, table_row::TableRow,
 };
 
 use crate::{
     ClearSelection, ExtendSelection, MoveFocusedCell, MoveUnit, NavigationDirection,
     settings::TableViewSettings,
     table_data_engine::{DisplayToDataMapping, TableDataEngine},
-    types::{AnyColumn, DataCellId, DisplayRow, TableLikeContent},
+    types::{AnyColumn, DataCellId, DataRow, DisplayRow, LineNumber, TableCell, TableLikeContent},
 };
+
+/// A way to set a row or cell apart from the others.
+#[cfg(any(test, feature = "test-support"))]
+use crate::table_data_engine::sorting_by_column::{AppliedSorting, SortDirection};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Highlight {
+    Modified,
+    Created,
+    Deleted,
+    /// Text that stands in for a value the cell doesn't have.
+    Placeholder,
+}
+
+/// Rows and cells to set apart, by data index.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Highlights {
+    pub rows: HashMap<usize, Highlight>,
+    /// Keyed by row and column.
+    pub cells: HashMap<(usize, usize), Highlight>,
+}
 
 /// The keyboard cursor: which cell is currently focused for navigation.
 /// Both fields are stored in data-space so the selection survives sort/filter changes.
@@ -126,6 +148,8 @@ pub struct TableView {
     pub(crate) is_loading: bool,
     /// The keyboard navigation cursor. `None` until the user first navigates.
     pub(crate) selection: Option<CellSelection>,
+    selection_enabled: bool,
+    pub(crate) highlights: Highlights,
 }
 
 impl TableView {
@@ -157,7 +181,298 @@ impl TableView {
             row_height,
             is_loading: false,
             selection: None,
+            selection_enabled: cfg!(any(test, debug_assertions)),
+            highlights: Highlights::default(),
         }
+    }
+
+    /// Turns on cell selection, which is otherwise limited to debug builds.
+    pub fn enable_selection(&mut self) {
+        self.selection_enabled = true;
+    }
+
+    /// Puts the cursor on the first visible cell unless there already is a selection.
+    pub fn ensure_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selection.is_none()
+            && self.engine.contents.number_of_cols > 0
+            && let Some(row) = self.engine.d2d_mapping().get_data_row(DisplayRow(0))
+        {
+            self.selection = Some(CellSelection::single_cell(DataCellId::new(
+                row,
+                AnyColumn(0),
+            )));
+            cx.notify();
+        }
+    }
+
+    /// Shrinks the selection to the cell the cursor is on.
+    pub fn collapse_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(selection) = &mut self.selection {
+            selection.anchor = selection.focus;
+            cx.notify();
+        }
+    }
+
+    /// The row and column of the cell the cursor is on, as indices into the contents.
+    pub fn focused_cell(&self) -> Option<(usize, usize)> {
+        let focus = self.selection?.focus;
+        self.engine.d2d_mapping().get_display_row(focus.row)?;
+        Some((focus.row.0, focus.col.0))
+    }
+
+    /// Replaces the text of cells given by row and column, leaving the scroll position and the
+    /// order of rows as is.
+    pub fn set_cell_texts(
+        &mut self,
+        texts: impl IntoIterator<Item = (usize, usize, SharedString)>,
+        cx: &mut Context<Self>,
+    ) {
+        let contents = Arc::make_mut(&mut self.engine.contents);
+        let column_count = contents.number_of_cols;
+        let mut changed_rows = BTreeSet::new();
+        for (row, column, text) in texts {
+            let Some(cells) = contents.rows.get_mut(row) else {
+                continue;
+            };
+            let mut edited_cells = cells.as_slice().to_vec();
+            let Some(cell) = edited_cells.get_mut(column) else {
+                continue;
+            };
+            if cell.display_value() == Some(&text) {
+                continue;
+            }
+            *cell = TableCell::Generated(text);
+            *cells = TableRow::from_vec(edited_cells, column_count);
+            changed_rows.insert(row);
+        }
+        if changed_rows.is_empty() {
+            return;
+        }
+        self.engine.calculate_available_filters();
+        for row in changed_rows {
+            if let Some(DisplayRow(display_row)) =
+                self.engine.d2d_mapping().get_display_row(DataRow(row))
+            {
+                self.list_state.splice(display_row..display_row + 1, 1);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Replaces the rows that stay below the others, whatever the sorting and filtering.
+    pub fn set_trailing_rows(&mut self, rows: Vec<TableRow<TableCell>>, cx: &mut Context<Self>) {
+        let previous_count = self.engine.trailing_rows;
+        if previous_count == 0 && rows.is_empty() {
+            return;
+        }
+        let contents = Arc::make_mut(&mut self.engine.contents);
+        let first = contents.rows.len().saturating_sub(previous_count);
+        contents.rows.truncate(first);
+        contents.line_numbers.truncate(first);
+        self.engine.trailing_rows = rows.len();
+        contents
+            .line_numbers
+            .extend((first..first + rows.len()).map(|row| LineNumber::Line(row + 1)));
+        contents.rows.extend(rows);
+        let end = contents.rows.len();
+        self.engine.calculate_available_filters();
+        self.engine.d2d_mapping_mut().set_trailing_rows(first..end);
+        self.rows_changed(cx);
+    }
+
+    /// Turns the trailing rows into ordinary rows where they are.
+    pub fn settle_trailing_rows(&mut self) {
+        self.engine.trailing_rows = 0;
+    }
+
+    /// Removes rows by data index, which renumbers the rows after them.
+    pub fn remove_rows(&mut self, removed: &BTreeSet<usize>, cx: &mut Context<Self>) {
+        if removed.is_empty() {
+            return;
+        }
+        let selected_display_row = self.focused_display_row();
+        let contents = Arc::make_mut(&mut self.engine.contents);
+        for &row in removed.iter().rev() {
+            if row < contents.rows.len() {
+                contents.rows.remove(row);
+            }
+            if row < contents.line_numbers.len() {
+                contents.line_numbers.remove(row);
+            }
+        }
+        self.engine.calculate_available_filters();
+        self.engine.d2d_mapping_mut().remove_rows(removed);
+        if let Some(selection) = self.selection {
+            // The indices in the selection may now name other rows.
+            self.selection = None;
+            self.select_display_row(selected_display_row, selection.focus.col);
+        }
+        self.rows_changed(cx);
+    }
+
+    /// Replaces the rows with more or newer ones of the same columns. Unlike
+    /// [`Self::set_contents`], this keeps the selection and the scroll position.
+    pub fn replace_rows(&mut self, rows: Vec<TableRow<TableCell>>, cx: &mut Context<Self>) {
+        let contents = Arc::make_mut(&mut self.engine.contents);
+        contents.line_numbers = (1..=rows.len()).map(LineNumber::Line).collect();
+        contents.rows = rows;
+        self.engine.trailing_rows = 0;
+        self.filter_sort_task = None;
+        self.engine.calculate_available_filters();
+        self.engine.set_d2d_mapping(DisplayToDataMapping::compute(
+            &self.engine.contents,
+            &self.engine.filter_stack,
+            self.engine.applied_sorting,
+        ));
+        self.sync_column_widths(cx);
+        self.rows_changed(cx);
+    }
+
+    /// Updates what depends on which rows are shown.
+    fn rows_changed(&mut self, cx: &mut Context<Self>) {
+        let visible_rows = self.engine.d2d_mapping().visible_row_count();
+        let scroll_top = self.list_state.logical_scroll_top();
+        self.list_state
+            .reset_with_uniform_height(visible_rows, self.row_height + px(1.0));
+        self.list_state.scroll_to(scroll_top);
+        if let Some(selection) = self.selection {
+            let is_shown = |row| self.engine.d2d_mapping().get_display_row(row).is_some();
+            if !is_shown(selection.focus.row) {
+                self.selection = None;
+                self.select_display_row(visible_rows.checked_sub(1), selection.focus.col);
+            } else if !is_shown(selection.anchor.row) {
+                self.selection = Some(CellSelection::single_cell(selection.focus));
+            }
+        }
+        cx.notify();
+    }
+
+    fn focused_display_row(&self) -> Option<usize> {
+        let focus = self.selection?.focus;
+        Some(self.engine.d2d_mapping().get_display_row(focus.row)?.0)
+    }
+
+    /// Selects a cell by display position, clamped to the rows that are shown.
+    fn select_display_row(&mut self, display_row: Option<usize>, column: AnyColumn) {
+        let mapping = self.engine.d2d_mapping();
+        let last_row = mapping.visible_row_count().checked_sub(1);
+        if let Some((display_row, last_row)) = display_row.zip(last_row)
+            && let Some(row) = mapping.get_data_row(DisplayRow(display_row.min(last_row)))
+        {
+            self.selection = Some(CellSelection::single_cell(DataCellId::new(row, column)));
+        }
+    }
+
+    /// Puts the cursor on a cell and scrolls to it.
+    pub fn select_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(DisplayRow(display_row)) = self.engine.d2d_mapping().get_display_row(DataRow(row))
+        else {
+            return;
+        };
+        self.selection = Some(CellSelection::single_cell(DataCellId::new(
+            DataRow(row),
+            AnyColumn(column),
+        )));
+        self.scroll_to_reveal_row(display_row, NavigationDirection::Down);
+        self.scroll_to_reveal_column(column, window, cx);
+        cx.notify();
+    }
+
+    /// The data indices of the rows that the selection touches, in the order shown.
+    pub fn selected_rows(&self) -> Vec<usize> {
+        let mapping = self.engine.d2d_mapping();
+        let Some((rows, _)) = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.display_bounds(mapping))
+        else {
+            return Vec::new();
+        };
+        rows.filter_map(|row| Some(mapping.get_data_row(DisplayRow(row))?.0))
+            .collect()
+    }
+
+    /// The data indices of all rows that pass the filters, in the order shown.
+    pub fn visible_rows(&self) -> Vec<usize> {
+        let mapping = self.engine.d2d_mapping();
+        (0..mapping.visible_row_count())
+            .filter_map(|row| Some(mapping.get_data_row(DisplayRow(row))?.0))
+            .collect()
+    }
+
+    /// Does what clicking a column's sort button does, for tests that have no mouse.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sort_descending(&mut self, column: usize, cx: &mut Context<Self>) {
+        self.engine.applied_sorting = Some(AppliedSorting {
+            col_idx: AnyColumn(column),
+            direction: SortDirection::Desc,
+        });
+        self.apply_filter_sort(cx);
+    }
+
+    pub fn set_highlights(&mut self, highlights: Highlights, cx: &mut Context<Self>) {
+        if self.highlights != highlights {
+            self.highlights = highlights;
+            cx.notify();
+        }
+    }
+
+    /// The text of the selected cells. Several cells are formatted as tab-separated values.
+    pub fn selected_text(&self) -> Option<String> {
+        let (rows, columns) = self
+            .selection
+            .as_ref()?
+            .display_bounds(self.engine.d2d_mapping())?;
+        self.cells_text(rows, columns)
+    }
+
+    /// The text of every row that the selection touches, as tab-separated values.
+    pub fn selected_rows_text(&self) -> Option<String> {
+        let (rows, _) = self
+            .selection
+            .as_ref()?
+            .display_bounds(self.engine.d2d_mapping())?;
+        let last_column = self.engine.contents.number_of_cols.checked_sub(1)?;
+        self.cells_text(rows, 0..=last_column)
+    }
+
+    fn cells_text(
+        &self,
+        rows: RangeInclusive<usize>,
+        columns: RangeInclusive<usize>,
+    ) -> Option<String> {
+        let cell_text = |row: usize, column: usize| {
+            let data_row = self.engine.d2d_mapping().get_data_row(DisplayRow(row))?;
+            let cell = self
+                .engine
+                .contents
+                .get_row(data_row)?
+                .get(AnyColumn(column))?;
+            Some(cell.display_value().cloned().unwrap_or_default())
+        };
+        if rows.start() == rows.end() && columns.start() == columns.end() {
+            return cell_text(*rows.start(), *columns.start()).map(|text| text.to_string());
+        }
+
+        let mut writer = csv::WriterBuilder::new()
+            .delimiter(b'\t')
+            .from_writer(Vec::new());
+        for row in rows {
+            let cells = columns
+                .clone()
+                .map(|column| cell_text(row, column))
+                .collect::<Option<Vec<_>>>()?;
+            writer
+                .write_record(cells.iter().map(AsRef::<str>::as_ref))
+                .ok()?;
+        }
+        String::from_utf8(writer.into_inner().ok()?).ok()
     }
 
     /// Replace the data shown by the grid. Recomputes filter menus and column widths, kicks off the
@@ -225,7 +540,7 @@ impl TableView {
     /// Spawns a background task to recompute the display-to-data mapping after a filter or sort
     /// change. Storing the task cancels any previous in-flight computation automatically.
     pub(crate) fn apply_filter_sort(&mut self, cx: &mut Context<Self>) {
-        let contents = self.engine.contents.clone();
+        let contents = self.engine.sortable_contents();
         let filter_stack = self.engine.filter_stack.clone();
         let sorting = self.engine.applied_sorting;
 
@@ -238,6 +553,12 @@ impl TableView {
 
             this.update(cx, |view, cx| {
                 view.engine.set_d2d_mapping(mapping);
+                // Trailing rows may have come or gone while the mapping was computed.
+                if view.engine.trailing_rows > 0 {
+                    let end = view.engine.contents.rows.len();
+                    let first = end.saturating_sub(view.engine.trailing_rows);
+                    view.engine.d2d_mapping_mut().set_trailing_rows(first..end);
+                }
                 let visible_rows = view.engine.d2d_mapping().visible_row_count();
                 // Uses the row height measured on the last render. Cheaper than a full
                 // `.measure_all()` pass; exact row heights are re-measured on scrolling.
@@ -251,7 +572,7 @@ impl TableView {
 
     #[inline]
     pub(crate) fn is_selection_enabled(&self) -> bool {
-        cfg!(any(test, debug_assertions))
+        self.selection_enabled
     }
 
     pub(crate) fn move_focused_cell(
@@ -710,6 +1031,66 @@ mod tests {
         // 5. Clear selection
         dispatch(&view, &ClearSelection, cx);
         assert_eq!(selection_bounds(&view, cx), None);
+    }
+
+    #[gpui::test]
+    fn test_copied_text(cx: &mut TestAppContext) {
+        let (view, cx) = setup_test_view(cx, 3, 3);
+        view.update(cx, |this, cx| {
+            assert_eq!(this.selected_text(), None);
+            this.ensure_selection(cx);
+            assert_eq!(this.selected_text().as_deref(), Some("val"));
+            assert_eq!(
+                this.selected_rows_text().as_deref(),
+                Some("val\tval\tval\n")
+            );
+        });
+
+        mouse_drag_cell(&view, 1, 1, cx);
+        view.update(cx, |this, cx| {
+            assert_eq!(
+                this.selected_text().as_deref(),
+                Some("val\tval\nval\tval\n")
+            );
+            this.collapse_selection(cx);
+            assert_eq!(this.selected_text().as_deref(), Some("val"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_set_cell_texts(cx: &mut TestAppContext) {
+        let (view, cx) = setup_test_view(cx, 3, 2);
+        view.update(cx, |this, cx| {
+            assert_eq!(this.focused_cell(), None);
+            this.ensure_selection(cx);
+            assert_eq!(this.focused_cell(), Some((0, 0)));
+            this.set_cell_texts([(0, 1, "edited".into()), (9, 9, "ignored".into())], cx);
+            assert_eq!(this.selected_rows_text().as_deref(), Some("val\tedited\n"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_trailing_and_removed_rows(cx: &mut TestAppContext) {
+        let (view, cx) = setup_test_view(cx, 3, 1);
+        let row =
+            |text: &str| TableRow::from_vec(vec![TableCell::Generated(text.to_string().into())], 1);
+        view.update(cx, |this, cx| {
+            this.set_trailing_rows(vec![row("new"), row("newer")], cx);
+            assert_eq!(this.visible_rows(), [0, 1, 2, 3, 4]);
+            this.apply_filter_sort(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |this, cx| {
+            assert_eq!(this.visible_rows(), [0, 1, 2, 3, 4]);
+            this.ensure_selection(cx);
+            this.set_trailing_rows(vec![row("new")], cx);
+            assert_eq!(this.visible_rows(), [0, 1, 2, 3]);
+            this.settle_trailing_rows();
+            this.remove_rows(&BTreeSet::from([0, 2]), cx);
+            assert_eq!(this.visible_rows(), [0, 1]);
+            assert_eq!(this.focused_cell(), Some((0, 0)));
+            assert_eq!(this.selected_text().as_deref(), Some("val"));
+        });
     }
 
     #[gpui::test]

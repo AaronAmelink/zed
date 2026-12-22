@@ -1,0 +1,142 @@
+//! Browses databases and object stores, and runs queries against them.
+
+mod cell_editor;
+mod change_review;
+mod completions;
+mod connection_form;
+mod connection_store;
+mod connections_file;
+mod database_panel;
+mod export_format_picker;
+mod history_picker;
+mod password_prompt;
+mod query_history;
+mod query_view;
+mod results_view;
+mod safeguards;
+mod staged_changes;
+
+use gpui::{App, EntityId, WeakEntity, actions};
+use workspace::{Workspace, item::Item};
+
+pub use database_panel::DatabasePanel;
+pub use query_view::QueryView;
+
+actions!(
+    database,
+    [
+        /// Toggles focus on the database panel.
+        ToggleFocus,
+        /// Opens the file that lists your database connections.
+        EditConnections,
+        /// Opens a form that adds a database connection.
+        AddConnection,
+        /// Opens a form that edits the selected connection.
+        EditConnection,
+        /// Tries to connect with the settings in the connection form.
+        TestConnection,
+        /// Expands the selected entry in the database panel.
+        ExpandSelectedEntry,
+        /// Collapses the selected entry in the database panel, or selects its parent.
+        CollapseSelectedEntry,
+        /// Reloads the selected entry in the database panel.
+        Refresh,
+        /// Closes the connection that the selected entry belongs to.
+        Disconnect,
+        /// Opens the query editor of the selected connection.
+        OpenQuery,
+        /// Runs the selected text, or the statement at the cursor.
+        RunQuery,
+        /// Stops the running query.
+        CancelQuery,
+        /// Starts or stops extending the selection in the query results.
+        ToggleVisualMode,
+        /// Copies the selected cells of the query results.
+        CopyCells,
+        /// Copies the selected rows of the query results.
+        CopyRows,
+        /// Stages a new value for the focused cell of the query results.
+        EditCell,
+        /// Stages a new row at the bottom of the query results.
+        NewRow,
+        /// Stages a copy of the current row, without its primary key.
+        DuplicateRow,
+        /// Stages the deletion of the current or selected rows, or restores them.
+        DeleteRows,
+        /// Reverts the last unsaved change to the query results.
+        UndoChange,
+        /// Stages the last reverted change to the query results again.
+        RedoChange,
+        /// Throws away all unsaved changes to the query results.
+        DiscardChanges,
+        /// Opens the row that the focused cell's foreign key points to.
+        FollowForeignKey,
+        /// Runs the statement of a truncated result again for more rows.
+        LoadMoreRows,
+        /// Writes the rows of the query results to a file.
+        ExportResults,
+        /// Copies the rows of the query results as CSV, JSON or INSERT statements.
+        CopyResultsAs,
+        /// Searches the statements that were run on this connection.
+        OpenQueryHistory,
+        /// Stores a null in the cell that is being edited.
+        SaveNull,
+    ]
+);
+
+pub fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
+            workspace.toggle_panel_focus::<DatabasePanel>(window, cx);
+        });
+        workspace.register_action(|_, _: &EditConnections, window, cx| {
+            connection_store::open_connections_file(window, cx);
+        });
+        workspace.register_action(|workspace, _: &AddConnection, window, cx| {
+            if let Some(panel) = workspace.panel::<DatabasePanel>(cx) {
+                let store = panel.read(cx).store().clone();
+                connection_form::ConnectionForm::open(store, None, workspace, window, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Whether a tab is in one of the workspace's panes. A tab that was moved still is.
+fn is_open<T: Item>(workspace: &WeakEntity<Workspace>, id: EntityId, cx: &App) -> bool {
+    workspace.upgrade().is_some_and(|workspace| {
+        workspace
+            .read(cx)
+            .items_of_type::<T>(cx)
+            .any(|item| item.entity_id() == id)
+    })
+}
+
+/// Joins an error with its causes, leaving out causes that the text before them already includes.
+fn error_message(error: &anyhow::Error) -> String {
+    let mut message = String::new();
+    for cause in error.chain().map(|cause| cause.to_string()) {
+        if message.is_empty() {
+            message = cause;
+        } else if !message.contains(&cause) {
+            message = format!("{message}: {cause}");
+        }
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_error_message_does_not_repeat_causes() {
+        let error = anyhow::anyhow!("no such table: users")
+            .context("database error: no such table: users")
+            .context("could not connect to local");
+        assert_eq!(
+            error_message(&error),
+            "could not connect to local: database error: no such table: users"
+        );
+    }
+}

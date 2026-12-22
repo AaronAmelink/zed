@@ -1,0 +1,699 @@
+mod exporting;
+mod follow_reference;
+mod load_more;
+mod saving;
+mod staging;
+
+use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc, time::Duration};
+
+use anyhow::{Result, ensure};
+use database_client::{
+    DatabaseClient, DatabaseKind, DocumentId, MAX_QUERY_ROWS, QueryOutput, QuerySession,
+};
+use fs::Fs;
+use gpui::{
+    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, Render,
+    SharedString, Subscription, Task, WeakEntity, Window,
+};
+use gpui_tokio::Tokio;
+use project::Project;
+use tabular_data_preview::{
+    TableView,
+    types::{LineNumber, TableCell, TableLikeContent},
+};
+use ui::{SpinnerLabel, prelude::*, table_row::TableRow};
+use util::ResultExt as _;
+use workspace::{
+    Workspace,
+    item::{Item, ItemBufferKind, ItemEvent, SaveOptions},
+};
+
+use crate::{
+    CancelQuery, CopyCells, CopyRows, ToggleVisualMode,
+    connection_store::ConnectionId,
+    error_message, is_open,
+    query_view::QueryView,
+    safeguards::{Safeguards, color_stripe, tab_icon},
+    staged_changes::{StagedChanges, Value},
+};
+
+const MAX_TOOLTIP_CHARACTERS: usize = 200;
+
+/// The server session of a query editor, which its result tabs edit cells in.
+#[derive(Clone, Default)]
+pub struct SharedSession {
+    pub session: Arc<QuerySession>,
+    is_busy: Rc<Cell<bool>>,
+}
+
+impl SharedSession {
+    /// Cancelling stops whatever the session is running, so only one statement may use it at a time.
+    pub fn claim(&self) -> Option<SessionClaim> {
+        (!self.is_busy.replace(true)).then(|| SessionClaim(self.is_busy.clone()))
+    }
+}
+
+/// Keeps a [`SharedSession`] to its holder until dropped.
+pub struct SessionClaim(Rc<Cell<bool>>);
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+pub struct ResultsConnection {
+    pub id: ConnectionId,
+    pub kind: DatabaseKind,
+    pub read_only: bool,
+    pub safeguards: Safeguards,
+    pub session: SharedSession,
+    pub client: DatabaseClient,
+    /// Where exports are written, which is always the local machine.
+    pub fs: Arc<dyn Fs>,
+}
+
+pub enum ResultsStatus {
+    Idle,
+    Working(&'static str),
+    Cancelling,
+    Finished(SharedString),
+    Failed(SharedString),
+}
+
+/// The rows returned by one run of a statement.
+pub struct ResultsView {
+    title: SharedString,
+    workspace: WeakEntity<Workspace>,
+    /// The editor whose session these results belong to.
+    query_view: WeakEntity<QueryView>,
+    connection: ResultsConnection,
+    pub(crate) table: Entity<TableView>,
+    /// The statement that returned these results, which the editor may no longer contain.
+    statement: String,
+    columns: Vec<String>,
+    /// The rows as the database holds them. `table` shows them with the staged changes.
+    pub(crate) rows: Vec<Vec<Option<SharedString>>>,
+    document_ids: Vec<Option<DocumentId>>,
+    pub(crate) staged: StagedChanges,
+    /// The cells of `table` that show a staged value instead of the one in `rows`.
+    shown_edits: BTreeSet<(usize, usize)>,
+    summary: SharedString,
+    truncated: bool,
+    /// Set when the rows were cut off by their size, so that a higher row limit won't help.
+    is_size_limited: bool,
+    row_limit: usize,
+    /// Set once a truncated result has cost a session its connection. Running the statement
+    /// again in the shared session could then roll back a transaction that was opened since.
+    needs_own_session: bool,
+    pub(crate) status: ResultsStatus,
+    /// The one operation that may be in progress.
+    pub(crate) task: Option<Task<()>>,
+    pub(crate) session_claim: Option<SessionClaim>,
+    /// The session that a statement of `task` is running in, which cancelling stops.
+    running_session: Option<Arc<QuerySession>>,
+    pub(crate) is_visual_mode: bool,
+    focus_handle: FocusHandle,
+    /// The table has no cell to select until it has sorted its rows in the background.
+    initial_selection: Option<Subscription>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl ResultsView {
+    pub fn new(
+        title: SharedString,
+        statement: String,
+        output: QueryOutput,
+        summary: SharedString,
+        connection: ResultsConnection,
+        query_view: WeakEntity<QueryView>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let is_size_limited = output.truncated && output.rows.len() < MAX_QUERY_ROWS;
+        let rows = shared_rows(output.rows);
+        let contents = table_contents(&output.columns, &rows);
+        let table = cx.new(|cx| {
+            let mut table = TableView::new(window, cx);
+            table.enable_selection();
+            table.set_contents(contents, cx);
+            table
+        });
+        let initial_selection = cx.observe(&table, |this, table, cx| {
+            table.update(cx, |table, cx| table.ensure_selection(cx));
+            if table.read(cx).focused_cell().is_some() {
+                this.initial_selection = None;
+            }
+        });
+        let focus_handle = cx.focus_handle();
+        let subscriptions = [
+            cx.on_focus(&focus_handle, window, |this, window, cx| {
+                this.table
+                    .update(cx, |table, cx| table.ensure_selection(cx));
+                this.table.focus_handle(cx).focus(window, cx);
+            }),
+            // Closing the window releases the tab without removing it from its pane.
+            cx.on_release(|this, cx| this.cancel_on_release(cx)),
+        ];
+        Self {
+            title,
+            workspace,
+            query_view,
+            connection,
+            table,
+            statement,
+            columns: output.columns,
+            staged: StagedChanges::new(rows.len()),
+            rows,
+            document_ids: output.document_ids,
+            shown_edits: BTreeSet::new(),
+            summary,
+            truncated: output.truncated,
+            is_size_limited,
+            row_limit: MAX_QUERY_ROWS,
+            needs_own_session: output.session_reset,
+            status: ResultsStatus::Idle,
+            task: None,
+            session_claim: None,
+            running_session: None,
+            is_visual_mode: false,
+            focus_handle,
+            initial_selection: Some(initial_selection),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn toggle_visual_mode(&mut self, _: &ToggleVisualMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_visual_mode {
+            self.leave_visual_mode(cx);
+        } else {
+            self.is_visual_mode = true;
+            cx.notify();
+        }
+    }
+
+    fn leave_visual_mode(&mut self, cx: &mut Context<Self>) {
+        self.is_visual_mode = false;
+        self.table
+            .update(cx, |table, cx| table.collapse_selection(cx));
+        cx.notify();
+    }
+
+    fn copy_cells(&mut self, _: &CopyCells, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy(TableView::selected_text, cx);
+    }
+
+    fn copy_rows(&mut self, _: &CopyRows, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy(TableView::selected_rows_text, cx);
+    }
+
+    fn copy(&mut self, text: fn(&TableView) -> Option<String>, cx: &mut Context<Self>) {
+        let Some(text) = text(self.table.read(cx)) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if self.is_visual_mode {
+            self.leave_visual_mode(cx);
+        }
+    }
+
+    fn report(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.status = ResultsStatus::Finished(message.into());
+        cx.notify();
+    }
+
+    fn report_error(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.status = ResultsStatus::Failed(error_message(error).into());
+        cx.notify();
+    }
+
+    /// Takes the session for a statement that runs in `session`.
+    fn claim_session(
+        &mut self,
+        session: Arc<QuerySession>,
+        activity: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some(claim) = self.connection.session.claim() else {
+            anyhow::bail!("another statement is running in this session");
+        };
+        self.session_claim = Some(claim);
+        self.running_session = Some(session);
+        self.status = ResultsStatus::Working(activity);
+        cx.notify();
+        Ok(())
+    }
+
+    fn release_session(&mut self, cx: &mut Context<Self>) {
+        self.session_claim = None;
+        self.running_session = None;
+        cx.notify();
+    }
+
+    /// Returns whether another operation is in progress, and says so.
+    fn is_occupied(&mut self, cx: &mut Context<Self>) -> bool {
+        let is_occupied = self.task.is_some();
+        if is_occupied {
+            cx.notify();
+        }
+        is_occupied
+    }
+
+    /// Editing is pointless without the editor, which is the only way to commit a transaction
+    /// that its session has open.
+    fn ensure_query_editor_open(&self, cx: &App) -> Result<()> {
+        ensure!(
+            is_open::<QueryView>(&self.workspace, self.query_view.entity_id(), cx),
+            "the query editor of these results was closed; run the query again"
+        );
+        Ok(())
+    }
+
+    fn ensure_writable(&self, cx: &App) -> Result<()> {
+        self.ensure_query_editor_open(cx)?;
+        ensure!(
+            !self.connection.read_only,
+            "this connection is read-only; set \"read_only\": false in databases.json to edit cells"
+        );
+        Ok(())
+    }
+
+    /// The value of a cell with the staged changes. `None` for unset cells of new rows.
+    fn current_value(&self, row: usize, column: usize) -> Option<Value> {
+        self.staged.value(row, column).cloned().or_else(|| {
+            let cell = self.rows.get(row)?.get(column)?;
+            Some(cell.as_ref().map(|text| text.to_string()))
+        })
+    }
+
+    fn current_row(&self, row: usize) -> Vec<Value> {
+        (0..self.columns.len())
+            .map(|column| self.current_value(row, column).flatten())
+            .collect()
+    }
+
+    fn original_row(&self, row: usize) -> Vec<Value> {
+        self.rows.get(row).map_or_else(Vec::new, |cells| {
+            cells
+                .iter()
+                .map(|cell| cell.as_ref().map(|text| text.to_string()))
+                .collect()
+        })
+    }
+
+    fn cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
+        self.stop_statement(cx);
+    }
+
+    fn stop_statement(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.status, ResultsStatus::Cancelling) {
+            return;
+        }
+        let Some(session) = self.running_session.clone() else {
+            return;
+        };
+        self.status = ResultsStatus::Cancelling;
+        cx.notify();
+        let client = self.connection.client.clone();
+        let cancellation = Tokio::spawn_result(cx, async move { client.cancel(&session).await });
+        // Replacing the task drops the operation. The session stays claimed until the server has
+        // responded, so that the cancellation can't reach a statement started right after it.
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let cancelled = cancellation.await;
+            this.update(cx, |this, cx| {
+                this.task = None;
+                this.release_session(cx);
+                match cancelled {
+                    Ok(()) => this.report("Cancelled", cx),
+                    Err(error) => this.report_error(
+                        &error.context("the statement may still be running on the server"),
+                        cx,
+                    ),
+                }
+            })
+            .log_err();
+        }));
+    }
+
+    fn cancel_on_release(&mut self, cx: &mut App) {
+        if let Some(session) = self.running_session.take() {
+            let client = self.connection.client.clone();
+            Tokio::spawn_result(cx, async move { client.cancel(&session).await })
+                .detach_and_log_err(cx);
+        }
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_working = self.session_claim.is_some();
+        let message = match &self.status {
+            ResultsStatus::Idle | ResultsStatus::Failed(_) => None,
+            ResultsStatus::Working(activity) => Some((*activity).into()),
+            ResultsStatus::Cancelling => Some("Cancelling…".into()),
+            ResultsStatus::Finished(message) => Some(message.clone()),
+        };
+        let change_count = self.staged.change_count();
+        h_flex()
+            .flex_none()
+            .w_full()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().toolbar_background)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .children(color_stripe(self.connection.safeguards.color, cx))
+                    .child(Label::new(self.summary.clone()).size(LabelSize::Small))
+                    .when(change_count > 0, |this| {
+                        this.child(
+                            Label::new(unsaved_changes(change_count))
+                                .size(LabelSize::Small)
+                                .color(Color::Modified),
+                        )
+                    })
+                    .when(is_working, |this| this.child(SpinnerLabel::new()))
+                    .when_some(message, |this, message: SharedString| {
+                        this.child(Label::new(message).size(LabelSize::Small))
+                    })
+                    .when(matches!(self.status, ResultsStatus::Failed(_)), |this| {
+                        this.child(
+                            Label::new("Failed")
+                                .size(LabelSize::Small)
+                                .color(Color::Error),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .when(self.can_load_more(), |this| {
+                        this.child(
+                            Button::new("load-more", "Load more")
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.load_more(&crate::LoadMoreRows, window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Label::new(self.connection.kind.label())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(access_label(self.connection.read_only))
+                    .when(is_working, |this| {
+                        this.child(
+                            Button::new("cancel-statement", "Cancel")
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_query(&CancelQuery, window, cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+}
+
+fn unsaved_changes(count: usize) -> String {
+    let noun = if count == 1 { "change" } else { "changes" };
+    format!("{count} unsaved {noun}")
+}
+
+pub fn access_label(read_only: bool) -> Label {
+    let (text, color) = if read_only {
+        ("Read-only", Color::Muted)
+    } else {
+        ("Writable", Color::Warning)
+    };
+    Label::new(text).size(LabelSize::Small).color(color)
+}
+
+pub fn summary(output: &QueryOutput, elapsed: Duration, row_limit: usize) -> String {
+    let milliseconds = elapsed.as_millis();
+    if output.truncated {
+        let limit = if output.rows.len() == row_limit {
+            format!("First {row_limit} rows")
+        } else {
+            format!("First {} rows (size limit)", output.rows.len())
+        };
+        let reset = if output.session_reset {
+            "; session reset, open transactions were rolled back"
+        } else {
+            ""
+        };
+        return format!("{limit} in {milliseconds} ms{reset}");
+    }
+    let count = if output.columns.is_empty() {
+        output.rows_affected.unwrap_or(0)
+    } else {
+        output.rows.len() as u64
+    };
+    let noun = if count == 1 { "row" } else { "rows" };
+    let verb = if output.columns.is_empty() && count > 0 {
+        " affected"
+    } else {
+        ""
+    };
+    format!("{count} {noun}{verb} in {milliseconds} ms")
+}
+
+fn shared_rows(rows: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<SharedString>>> {
+    rows.into_iter()
+        .map(|cells| {
+            cells
+                .into_iter()
+                .map(|text| text.map(SharedString::from))
+                .collect()
+        })
+        .collect()
+}
+
+fn cell_text(cell: &Option<SharedString>) -> SharedString {
+    cell.clone().unwrap_or_else(|| "NULL".into())
+}
+
+fn table_rows(rows: &[Vec<Option<SharedString>>], columns: usize) -> Vec<TableRow<TableCell>> {
+    rows.iter()
+        .map(|cells| {
+            let cells = cells
+                .iter()
+                .map(|cell| TableCell::Generated(cell_text(cell)))
+                .collect();
+            TableRow::from_vec(cells, columns)
+        })
+        .collect()
+}
+
+fn table_contents(columns: &[String], rows: &[Vec<Option<SharedString>>]) -> TableLikeContent {
+    TableLikeContent {
+        number_of_cols: columns.len(),
+        headers: TableRow::from_vec(
+            columns
+                .iter()
+                .map(|name| TableCell::Generated(name.clone().into()))
+                .collect(),
+            columns.len(),
+        ),
+        rows: table_rows(rows, columns.len()),
+        line_numbers: (1..=rows.len()).map(LineNumber::Line).collect(),
+    }
+}
+
+impl Render for ResultsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut key_context = KeyContext::default();
+        key_context.add("DatabaseResults");
+        key_context.set(
+            "results_mode",
+            if self.is_visual_mode {
+                "visual"
+            } else {
+                "normal"
+            },
+        );
+        if self.session_claim.is_some() {
+            key_context.add("running");
+        }
+
+        v_flex()
+            .key_context(key_context)
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(cx.theme().colors().editor_background)
+            .on_action(cx.listener(Self::cancel_query))
+            .on_action(cx.listener(Self::toggle_visual_mode))
+            .on_action(cx.listener(Self::copy_cells))
+            .on_action(cx.listener(Self::copy_rows))
+            .on_action(cx.listener(Self::edit_cell))
+            .on_action(cx.listener(Self::new_row))
+            .on_action(cx.listener(Self::duplicate_row))
+            .on_action(cx.listener(Self::delete_rows))
+            .on_action(cx.listener(Self::undo_change))
+            .on_action(cx.listener(Self::redo_change))
+            .on_action(cx.listener(Self::discard_changes))
+            .on_action(cx.listener(Self::save_action))
+            .on_action(cx.listener(Self::follow_foreign_key))
+            .on_action(cx.listener(Self::load_more))
+            .on_action(cx.listener(Self::export_results))
+            .on_action(cx.listener(Self::copy_results_as))
+            .child(div().flex_1().min_h_0().child(self.table.clone()))
+            .child(self.render_status_bar(cx))
+            .when_some(
+                match &self.status {
+                    ResultsStatus::Failed(message) => Some(message.clone()),
+                    _ => None,
+                },
+                |this, message| {
+                    this.child(
+                        div()
+                            .id("results-error")
+                            .flex_none()
+                            .max_h(rems(10.))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .font_buffer(cx)
+                            .text_color(cx.theme().status().error)
+                            .child(message),
+                    )
+                },
+            )
+    }
+}
+
+impl Focusable for ResultsView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<ItemEvent> for ResultsView {}
+
+impl Item for ResultsView {
+    type Event = ItemEvent;
+
+    fn to_item_events(event: &ItemEvent, f: &mut dyn FnMut(ItemEvent)) {
+        f(*event);
+    }
+
+    fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+        self.title.clone()
+    }
+
+    fn tab_icon(&self, _: &Window, cx: &App) -> Option<Icon> {
+        Some(tab_icon(
+            IconName::Table,
+            self.connection.safeguards.color,
+            cx,
+        ))
+    }
+
+    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
+        let single_line = self
+            .statement
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(util::truncate_and_trailoff(&single_line, MAX_TOOLTIP_CHARACTERS).into())
+    }
+
+    fn on_removed(&self, cx: &mut Context<Self>) {
+        // Panes also remove tabs that only move elsewhere, which are added again right away.
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            this.update(cx, |this, cx| {
+                if !is_open::<Self>(&this.workspace, cx.entity_id(), cx) {
+                    this.stop_statement(cx);
+                }
+            })
+            .log_err();
+        });
+    }
+
+    fn is_dirty(&self, _: &App) -> bool {
+        !self.staged.is_empty()
+    }
+
+    fn can_save(&self, _: &App) -> bool {
+        true
+    }
+
+    // Panes only ask before closing unsaved items that are the sole view of what they hold.
+    fn buffer_kind(&self, _: &App) -> ItemBufferKind {
+        ItemBufferKind::Singleton
+    }
+
+    fn save(
+        &mut self,
+        _: SaveOptions,
+        _: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.begin_save(window, cx)
+    }
+
+    fn reload(
+        &mut self,
+        _: Entity<Project>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.discard_staged(cx);
+        Task::ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_summary() {
+        let output = |rows: usize| QueryOutput {
+            columns: vec!["id".into()],
+            rows: (0..rows).map(|row| vec![Some(row.to_string())]).collect(),
+            ..QueryOutput::default()
+        };
+        let elapsed = Duration::from_millis(12);
+        assert_eq!(
+            summary(&output(1), elapsed, MAX_QUERY_ROWS),
+            "1 row in 12 ms"
+        );
+        assert_eq!(
+            summary(&QueryOutput::default(), elapsed, MAX_QUERY_ROWS),
+            "0 rows in 12 ms"
+        );
+        let update = QueryOutput {
+            rows_affected: Some(3),
+            ..QueryOutput::default()
+        };
+        assert_eq!(
+            summary(&update, elapsed, MAX_QUERY_ROWS),
+            "3 rows affected in 12 ms"
+        );
+        let truncated = QueryOutput {
+            truncated: true,
+            session_reset: true,
+            ..output(MAX_QUERY_ROWS)
+        };
+        assert_eq!(
+            summary(&truncated, elapsed, MAX_QUERY_ROWS),
+            "First 1000 rows in 12 ms; session reset, open transactions were rolled back"
+        );
+    }
+
+    #[test]
+    fn test_session_can_only_be_claimed_once_at_a_time() {
+        let session = SharedSession::default();
+        let claim = session.claim();
+        assert!(claim.is_some());
+        assert!(session.claim().is_none());
+        assert!(session.claim().is_none());
+        drop(claim);
+        assert!(session.claim().is_some());
+    }
+}

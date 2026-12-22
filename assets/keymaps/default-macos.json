@@ -1814,4 +1814,73 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    "context": "DatabasePanel",
+    "use_key_equivalents": true,
+    "bindings": {
+      "left": "database::CollapseSelectedEntry",
+      "right": "database::ExpandSelectedEntry",
+      "escape": "database::ToggleFocus",
+    },
+  },
+  {
+    "context": "DatabaseQuery > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-enter": "database::RunQuery",
+      "cmd-alt-shift-h": "database::OpenQueryHistory",
+    },
+  },
+  {
+    "context": "(DatabaseQuery || DatabaseResults) && running",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-.": "database::CancelQuery",
+    },
+  },
+  {
+    "context": "DatabaseResults > TableView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-c": "database::CopyCells",
+      "cmd-shift-c": "database::CopyRows",
+      "enter": "database::EditCell",
+      "f2": "database::EditCell",
+      "cmd-alt-n": "database::NewRow",
+      "cmd-d": "database::DuplicateRow",
+      "delete": "database::DeleteRows",
+      "backspace": "database::DeleteRows",
+      "cmd-z": "database::UndoChange",
+      "cmd-shift-z": "database::RedoChange",
+      "cmd-shift-backspace": "database::DiscardChanges",
+      "f12": "database::FollowForeignKey",
+      "cmd-alt-m": "database::LoadMoreRows",
+      "cmd-alt-e": "database::ExportResults",
+      "cmd-alt-y": "database::CopyResultsAs",
+    },
+  },
+  {
+    "context": "DatabaseConnectionForm",
+    "bindings": {
+      "cmd-t": "database::TestConnection",
+    },
+  },
+  {
+    "context": "DatabaseConnectionForm > Editor",
+    "bindings": {
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious",
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "cmd-t": "database::TestConnection",
+    },
+  },
+  {
+    "context": "DatabaseCellEditor > Editor",
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "cmd-shift-delete": "database::SaveNull",
+    },
+  },
 ]
