@@ -110,6 +110,7 @@ pub fn init(cx: &mut App) {
     claude_quick_prompt::init(cx);
     claude_session_store::init(cx);
     claude_board::init(cx);
+    claude_launch::init(cx);
 
     register_serializable_item::<TerminalView>(cx);
 

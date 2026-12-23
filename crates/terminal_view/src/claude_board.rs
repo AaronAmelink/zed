@@ -4,7 +4,6 @@ use crate::{
     claude_close::{can_close, close_session},
     claude_code::ClaudeState,
     claude_jump::open_session,
-    claude_launch::start_claude_code,
     claude_session_store::{ClaudeSessionStore, milliseconds_since_epoch},
     claude_sessions::{ClaudeSession, Host, SessionKey},
 };
@@ -13,14 +12,12 @@ use gpui::{
     Render, ScrollHandle, SharedString, Subscription, WeakEntity, WeakFocusHandle, Window,
 };
 use std::{cmp::Reverse, path::Path};
-use task::RevealStrategy;
 use ui::{SpinnerLabel, Tooltip, prelude::*};
-use util::ResultExt as _;
 use workspace::{
     Workspace,
     item::{Item, WeakItemHandle},
 };
-use zed_actions::claude_code::{CloseSession, OpenSession, RefreshBoard, ToggleBoard};
+use zed_actions::claude_code::{CloseSession, NewSession, OpenSession, RefreshBoard, ToggleBoard};
 
 const HOOKS_HINT: &str =
     "Add Claude Code hooks to see tool calls here. The zed-custom plugin only sends edits.";
@@ -322,21 +319,6 @@ impl ClaudeBoard {
         cx.notify();
     }
 
-    fn start_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let start = start_claude_code(workspace.clone(), None, RevealStrategy::Always, window, cx);
-        cx.spawn(async move |_, cx| {
-            if let Err(error) = start.await {
-                workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.show_error(format!("Could not start Claude Code: {error:#}"), cx)
-                    })
-                    .log_err();
-            }
-        })
-        .detach();
-    }
-
     fn render_header(&self, rows: &[ClaudeSession], cx: &mut Context<Self>) -> impl IntoElement {
         let count = |state| rows.iter().filter(|row| row.state == state).count();
         let totals = format!(
@@ -572,7 +554,7 @@ impl Render for ClaudeBoard {
                         .child(Label::new("No Claude Code sessions").color(Color::Muted))
                         .child(
                             Button::new("start-claude-code", "Start Claude Code").on_click(
-                                cx.listener(|this, _, window, cx| this.start_session(window, cx)),
+                                |_, window, cx| window.dispatch_action(Box::new(NewSession), cx),
                             ),
                         ),
                 )

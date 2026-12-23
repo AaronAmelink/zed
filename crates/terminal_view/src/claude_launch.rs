@@ -5,8 +5,8 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, AppContext as _, AsyncWindowContext, Bounds, Entity, Task, WeakEntity, Window, font, px,
-    size,
+    App, AppContext as _, AsyncWindowContext, Bounds, Context, Entity, Task, WeakEntity, Window,
+    font, px, size,
 };
 use project::{Project, TaskSourceKind};
 use settings::Settings as _;
@@ -14,10 +14,38 @@ use task::{
     RevealStrategy, RevealTarget, Shell, ShellBuilder, ShellKind, SpawnInTerminal, TaskContext,
     TaskTemplate,
 };
-use terminal::{MouseInputMode, TerminalBounds, terminal_settings::TerminalSettings};
+use terminal::{MouseInputMode, TaskStatus, TerminalBounds, terminal_settings::TerminalSettings};
 use theme_settings::ThemeSettings;
 use ui::rems;
+use util::ResultExt as _;
 use workspace::{Pane, Workspace};
+use zed_actions::claude_code::NewSession;
+
+pub(crate) fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(start_new_session);
+    })
+    .detach();
+}
+
+fn start_new_session(
+    _: &mut Workspace,
+    _: &NewSession,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let start = start_claude_code(cx.weak_entity(), None, RevealStrategy::Always, window, cx);
+    cx.spawn(async move |workspace, cx| {
+        if let Err(error) = start.await {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_error(format!("Could not start Claude Code: {error:#}"), cx)
+                })
+                .log_err();
+        }
+    })
+    .detach();
+}
 
 /// Starts a new Claude Code session in a center terminal, optionally with a
 /// first prompt. `RevealStrategy::Always` shows the terminal, unless a modal
@@ -30,13 +58,17 @@ pub(crate) fn start_claude_code(
     cx: &mut App,
 ) -> Task<Result<Entity<TerminalView>>> {
     window.spawn(cx, async move |cx| {
-        let spawn = claude_code_spawn(&workspace, prompt.as_deref(), cx).await?;
+        let mut spawn = claude_code_spawn(&workspace, prompt.as_deref(), cx).await?;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<TerminalPanel>(cx))?;
+        if let Some(panel) = &panel {
+            spawn.full_label = panel.update(cx, |panel, cx| {
+                unused_task_label(panel, &spawn.full_label, cx)
+            });
+        }
         if reveal != RevealStrategy::Always {
             return spawn_in_background(&workspace, spawn, cx).await;
         }
-        let panel = workspace
-            .update(cx, |workspace, cx| workspace.panel::<TerminalPanel>(cx))?
-            .context("the terminal panel is not available")?;
+        let panel = panel.context("the terminal panel is not available")?;
         let terminal = panel
             .update_in(cx, |panel, window, cx| panel.spawn_task(&spawn, window, cx))?
             .await?;
@@ -48,6 +80,32 @@ pub(crate) fn start_claude_code(
             })?
             .context("the new terminal was closed")
     })
+}
+
+/// Spawning the user's own Claude Code task reuses the newest terminal with
+/// the task's full label. A session next to a running one gets a label of its
+/// own, so that the task keeps going to the first.
+fn unused_task_label(panel: &TerminalPanel, label: &str, cx: &mut App) -> String {
+    let mut candidate = label.to_string();
+    let mut number = 1;
+    while is_task_running(panel, &candidate, cx) {
+        number += 1;
+        candidate = format!("{label} {number}");
+    }
+    candidate
+}
+
+fn is_task_running(panel: &TerminalPanel, label: &str, cx: &mut App) -> bool {
+    panel
+        .terminals_for_task(label, cx)
+        .iter()
+        .any(|(_, _, view)| {
+            view.read(cx)
+                .terminal
+                .read(cx)
+                .task()
+                .is_some_and(|task| task.status == TaskStatus::Running)
+        })
 }
 
 /// The terminal panel activates the terminals it spawns, so this adds the tab
@@ -531,6 +589,43 @@ pub(crate) mod tests {
 
         let spawn = resolve_spawn(&workspace, window_handle, None, cx).await;
         assert_eq!(spawn.args, Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    async fn test_new_sessions_leave_the_first_to_the_task(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = init_claude_workspace(cx, true).await;
+        // `cat` waits for input, so the tasks keep running.
+        set_global_tasks(
+            &project,
+            json!([{ "label": "Claude Code", "command": "cat" }]),
+            cx,
+        );
+        for _ in 0..3 {
+            let start = window_handle
+                .update(cx, |_, window, cx| {
+                    start_claude_code(
+                        workspace.downgrade(),
+                        None,
+                        RevealStrategy::Always,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            start.await.unwrap();
+        }
+
+        let labels = cx.read(|cx| {
+            workspace
+                .read(cx)
+                .items_of_type::<TerminalView>(cx)
+                .map(|view| {
+                    let terminal = view.read(cx).terminal.read(cx);
+                    terminal.task().unwrap().spawned_task.full_label.clone()
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(labels, ["Claude Code", "Claude Code 2", "Claude Code 3"]);
     }
 
     #[gpui::test]

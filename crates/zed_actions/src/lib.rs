@@ -939,6 +939,8 @@ pub mod claude_code {
             ToggleBoard,
             /// Asks Claude Code for its sessions again.
             RefreshBoard,
+            /// Starts another Claude Code session in a new terminal tab.
+            NewSession,
             /// Jumps to the selected Claude Code session.
             OpenSession,
             /// Closes the selected Claude Code session. Its conversation is kept.

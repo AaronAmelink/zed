@@ -791,7 +791,7 @@ impl TerminalPanel {
             .detach_and_log_err(cx);
     }
 
-    fn terminals_for_task(
+    pub(crate) fn terminals_for_task(
         &self,
         label: &str,
         cx: &mut App,
