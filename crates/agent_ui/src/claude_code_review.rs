@@ -12,7 +12,7 @@ use project::{Project, ProjectItem as _, ProjectPath};
 use std::path::{Path, PathBuf};
 use text::Rope;
 use ui::Color;
-use util::ResultExt as _;
+use util::{ResultExt as _, paths::PathStyle};
 use workspace::{
     Workspace,
     pending_edits::{PendingEditIndicator, register_pending_edits_provider},
@@ -366,6 +366,7 @@ pub fn resolve_location_path(
     raw: &str,
     cwd: &Path,
     worktree_roots: &[PathBuf],
+    path_style: PathStyle,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let path = Path::new(raw);
@@ -374,7 +375,7 @@ pub fn resolve_location_path(
     }
     std::iter::once(cwd)
         .chain(worktree_roots.iter().map(PathBuf::as_path))
-        .map(|root| root.join(path))
+        .map(|root| path_style.join(root, path))
         .find(|candidate| exists(candidate))
 }
 
@@ -389,6 +390,7 @@ pub fn open_locations(
     cx: &mut App,
 ) -> OpenOutcome {
     let project = workspace.read(cx).project().clone();
+    let path_style = project.read(cx).path_style(cx);
     let worktree_roots = project
         .read(cx)
         .visible_worktrees(cx)
@@ -406,7 +408,13 @@ pub fn open_locations(
     let mut locations = Vec::new();
     for request in requested {
         let label = format!("{}:{}-{}", request.path, request.start_line, request.end_line);
-        match resolve_location_path(&request.path, cwd, &worktree_roots, &is_project_file) {
+        match resolve_location_path(
+            &request.path,
+            cwd,
+            &worktree_roots,
+            path_style,
+            &is_project_file,
+        ) {
             Some(abs_path) => {
                 locations.push(OpenLocation {
                     abs_path,
@@ -537,20 +545,59 @@ mod tests {
         let roots = [PathBuf::from("/other"), PathBuf::from("/repo")];
 
         assert_eq!(
-            resolve_location_path("src/a.rs", Path::new("/repo"), &roots, &exists),
+            resolve_location_path(
+                "src/a.rs",
+                Path::new("/repo"),
+                &roots,
+                PathStyle::Unix,
+                &exists
+            ),
             Some(PathBuf::from("/repo/src/a.rs"))
         );
         assert_eq!(
-            resolve_location_path("b.rs", Path::new("/repo/src"), &roots, &exists),
+            resolve_location_path(
+                "b.rs",
+                Path::new("/repo/src"),
+                &roots,
+                PathStyle::Unix,
+                &exists
+            ),
             Some(PathBuf::from("/other/b.rs"))
         );
         assert_eq!(
-            resolve_location_path("/repo/src/a.rs", Path::new("/elsewhere"), &roots, &exists),
+            resolve_location_path(
+                "/repo/src/a.rs",
+                Path::new("/elsewhere"),
+                &roots,
+                PathStyle::Unix,
+                &exists
+            ),
             Some(PathBuf::from("/repo/src/a.rs"))
         );
         assert_eq!(
-            resolve_location_path("missing.rs", Path::new("/repo"), &roots, &exists),
+            resolve_location_path(
+                "missing.rs",
+                Path::new("/repo"),
+                &roots,
+                PathStyle::Unix,
+                &exists
+            ),
             None
+        );
+    }
+
+    #[test]
+    fn test_resolve_location_path_joins_with_the_project_path_style() {
+        let expected = PathBuf::from(r"C:\repo\a.rs");
+        assert_eq!(
+            resolve_location_path(
+                "a.rs",
+                Path::new(r"C:\repo"),
+                &[],
+                PathStyle::Windows,
+                &|path: &Path| path == expected,
+            ),
+            Some(expected.clone())
         );
     }
 
