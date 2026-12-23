@@ -5,20 +5,25 @@ mod exporting;
 mod follow_reference;
 mod load_more;
 mod mouse;
+mod paste;
 mod saving;
+mod search;
 mod staging;
+pub(crate) mod vim;
+
+pub(crate) use self::search::submit_search;
 
 use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
 use database_client::{
-    ColumnDetails, DatabaseClient, DatabaseKind, DocumentId, MAX_QUERY_ROWS, QueryOutput,
-    QuerySession,
+    ColumnDetails, DatabaseClient, DatabaseKind, DocumentId, DuplicableColumns, MAX_QUERY_ROWS,
+    QueryOutput, QuerySession,
 };
 use fs::Fs;
 use gpui::{
-    App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    KeyContext, Render, SharedString, Subscription, Task, WeakEntity, Window,
+    App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext, Render,
+    SharedString, Subscription, Task, WeakEntity, Window,
 };
 use gpui_tokio::Tokio;
 use project::Project;
@@ -31,10 +36,11 @@ use util::ResultExt as _;
 use workspace::{
     Workspace,
     item::{Item, ItemBufferKind, ItemEvent, SaveOptions},
+    searchable::SearchableItemHandle,
 };
 
 use crate::{
-    CancelQuery, CopyCells, CopyRows, ToggleVisualMode,
+    CancelQuery,
     connection_store::ConnectionId,
     error_message, is_open,
     query_view::QueryView,
@@ -117,7 +123,12 @@ pub struct ResultsView {
     pub(crate) session_claim: Option<SessionClaim>,
     /// The session that a statement of `task` is running in, which cancelling stops.
     running_session: Option<Arc<QuerySession>>,
-    pub(crate) is_visual_mode: bool,
+    pub(crate) mode: vim::Mode,
+    /// The digits typed before the next command.
+    pub(crate) pending_count: Option<usize>,
+    last_change: Option<vim::Change>,
+    /// What rows made from others take over, once the catalog has answered.
+    duplicable: Option<DuplicableColumns>,
     focus_handle: FocusHandle,
     pub(crate) cell_input: Option<editing::ActiveCellInput>,
     context_menu: Option<mouse::OpenContextMenu>,
@@ -128,7 +139,7 @@ pub struct ResultsView {
     pub(crate) has_editable_rows: bool,
     /// The table has no cell to select until it has sorted its rows in the background.
     initial_selection: Option<Subscription>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl ResultsView {
@@ -163,6 +174,7 @@ impl ResultsView {
         let focus_handle = cx.focus_handle();
         let subscriptions = [
             cx.subscribe_in(&table, window, Self::handle_table_event),
+            cx.observe_keystrokes(Self::drop_unused_count),
             cx.on_focus(&focus_handle, window, |this, window, cx| {
                 this.table
                     .update(cx, |table, cx| table.ensure_selection(cx));
@@ -192,7 +204,10 @@ impl ResultsView {
             task: None,
             session_claim: None,
             running_session: None,
-            is_visual_mode: false,
+            mode: vim::Mode::Normal,
+            pending_count: None,
+            last_change: None,
+            duplicable: None,
             focus_handle,
             cell_input: None,
             context_menu: None,
@@ -209,40 +224,6 @@ impl ResultsView {
     /// The query editor that these results came from.
     pub(crate) fn query_view_id(&self) -> EntityId {
         self.query_view.entity_id()
-    }
-
-    fn toggle_visual_mode(&mut self, _: &ToggleVisualMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_visual_mode {
-            self.leave_visual_mode(cx);
-        } else {
-            self.is_visual_mode = true;
-            cx.notify();
-        }
-    }
-
-    fn leave_visual_mode(&mut self, cx: &mut Context<Self>) {
-        self.is_visual_mode = false;
-        self.table
-            .update(cx, |table, cx| table.collapse_selection(cx));
-        cx.notify();
-    }
-
-    fn copy_cells(&mut self, _: &CopyCells, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy(TableView::selected_text, cx);
-    }
-
-    fn copy_rows(&mut self, _: &CopyRows, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy(TableView::selected_rows_text, cx);
-    }
-
-    fn copy(&mut self, text: fn(&TableView) -> Option<String>, cx: &mut Context<Self>) {
-        let Some(text) = text(self.table.read(cx)) else {
-            return;
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        if self.is_visual_mode {
-            self.leave_visual_mode(cx);
-        }
     }
 
     fn report(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -380,6 +361,11 @@ impl ResultsView {
             ResultsStatus::Finished(message) => Some(message.clone()),
         };
         let change_count = self.staged.change_count();
+        let mode_name = match self.mode {
+            vim::Mode::Normal => None,
+            vim::Mode::Visual => Some("VISUAL"),
+            vim::Mode::VisualLine => Some("V-LINE"),
+        };
         let selection_size = self
             .table
             .read(cx)
@@ -399,6 +385,16 @@ impl ResultsView {
                 h_flex()
                     .gap_2()
                     .children(color_stripe(self.connection.safeguards.color, cx))
+                    .when_some(mode_name, |this, mode_name| {
+                        this.child(Label::new(mode_name).size(LabelSize::Small))
+                    })
+                    .when_some(self.pending_count, |this, count| {
+                        this.child(
+                            Label::new(count.to_string())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                    })
                     .child(Label::new(self.summary.clone()).size(LabelSize::Small))
                     .when(change_count > 0, |this| {
                         this.child(
@@ -554,12 +550,15 @@ impl Render for ResultsView {
         key_context.add("DatabaseResults");
         key_context.set(
             "results_mode",
-            if self.is_visual_mode {
-                "visual"
-            } else {
-                "normal"
+            match self.mode {
+                vim::Mode::Normal => "normal",
+                vim::Mode::Visual => "visual",
+                vim::Mode::VisualLine => "visual_line",
             },
         );
+        if self.pending_count.is_some() {
+            key_context.add("count");
+        }
         if self.session_claim.is_some() {
             key_context.add("running");
         }
@@ -571,6 +570,26 @@ impl Render for ResultsView {
             .bg(cx.theme().colors().editor_background)
             .on_action(cx.listener(Self::cancel_query))
             .on_action(cx.listener(Self::toggle_visual_mode))
+            .on_action(cx.listener(Self::toggle_visual_line_mode))
+            .on_action(cx.listener(Self::swap_selection_corner))
+            .on_action(cx.listener(Self::push_count))
+            .on_action(cx.listener(Self::clear_count))
+            .capture_action(cx.listener(Self::move_by_count))
+            .capture_action(cx.listener(Self::extend_by_count))
+            .on_action(cx.listener(Self::next_cell))
+            .on_action(cx.listener(Self::previous_cell))
+            .on_action(cx.listener(Self::edit_first_cell))
+            .on_action(cx.listener(Self::edit_last_cell))
+            .on_action(cx.listener(Self::replace_row))
+            .on_action(cx.listener(Self::clear_cells))
+            .on_action(cx.listener(Self::open_row))
+            .on_action(cx.listener(Self::increment_cell))
+            .on_action(cx.listener(Self::decrement_cell))
+            .on_action(cx.listener(Self::repeat_last_change))
+            .on_action(cx.listener(Self::copy_rows_to))
+            .on_action(cx.listener(Self::delete_rows_to))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::search_for_cell))
             .on_action(cx.listener(Self::copy_cells))
             .on_action(cx.listener(Self::copy_rows))
             .on_action(cx.listener(Self::edit_cell))
@@ -672,6 +691,14 @@ impl Item for ResultsView {
 
     fn is_dirty(&self, _: &App) -> bool {
         !self.staged.is_empty()
+    }
+
+    fn as_searchable(
+        &self,
+        handle: &Entity<Self>,
+        _: &App,
+    ) -> Option<Box<dyn SearchableItemHandle>> {
+        Some(Box::new(handle.clone()))
     }
 
     fn can_save(&self, _: &App) -> bool {

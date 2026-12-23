@@ -285,6 +285,23 @@ async fn test_resizes_columns_with_the_mouse_and_keys(cx: &mut TestAppContext) {
     );
     assert_width(widths(&results, cx)[2], before - px(40.));
 
+    // Scrolled to the very end, the divider still follows the pointer.
+    cx.simulate_keystrokes("l");
+    let before = widths(&results, cx)[2];
+    let header = bounds("column-divider-header-3", cx);
+    let to = point(header.center().x - px(40.), header.center().y);
+    cx.simulate_mouse_move(header.center(), None, Modifiers::default());
+    cx.simulate_mouse_down(header.center(), MouseButton::Left, Modifiers::default());
+    for position in [point(to.x + px(20.), to.y), to, to] {
+        cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+    assert_width(widths(&results, cx)[2], before - px(40.));
+    assert_width(bounds("column-divider-header-3", cx).center().x, to.x);
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert_width(widths(&results, cx)[2], before - px(40.));
+
     cx.simulate_keystrokes("g g 0");
     let narrow = widths(&results, cx)[0];
     cx.simulate_keystrokes(">");
@@ -636,7 +653,7 @@ async fn test_selects_rows_by_their_numbers(cx: &mut TestAppContext) {
     let to = bounds("table-row-number-0", cx).center();
     drag(from, to, cx);
     assert_eq!(selection_size(&results, cx), Some((2, 2)));
-    results.read_with(cx, |results, _| assert!(!results.is_visual_mode));
+    results.read_with(cx, |results, _| assert_eq!(results.mode, Mode::Normal));
 
     cx.simulate_keystrokes("delete");
     assert_eq!(change_count(&results, cx), 2);

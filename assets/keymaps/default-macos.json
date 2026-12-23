@@ -1842,6 +1842,8 @@
     "context": "DatabaseResults > TableView",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-v": "database::PasteCells",
+      "cmd-f": "buffer_search::Deploy",
       "shift-enter": "database::EditCellInWindow",
       "f5": "database::RefreshResults",
       "cmd-shift-r": "database::RefreshResults",

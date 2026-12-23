@@ -247,9 +247,13 @@ impl DatabaseClient {
         match &self.backend {
             Backend::Sql(client) => client.duplicable_columns(session, statement, columns).await,
             Backend::Mongo(_) => {
-                let (key, copied) = (0..columns.len())
+                let (key, copied): (Vec<_>, _) = (0..columns.len())
                     .partition(|&index| columns.get(index).is_some_and(|name| name == "_id"));
-                Ok(DuplicableColumns { copied, key })
+                Ok(DuplicableColumns {
+                    copied,
+                    generated: key.clone(),
+                    key,
+                })
             }
             Backend::ObjectStore(_) => bail!("S3 connections can only be browsed"),
         }

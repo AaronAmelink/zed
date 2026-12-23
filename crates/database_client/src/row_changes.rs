@@ -72,6 +72,8 @@ pub struct DuplicableColumns {
     pub copied: Vec<usize>,
     /// Result columns of the primary key, which a copy needs new values for.
     pub key: Vec<usize>,
+    /// Result columns that the database fills in itself.
+    pub generated: Vec<usize>,
 }
 
 /// The order to apply changes in: deletes free up keys and unique values for updates, which in
@@ -276,6 +278,9 @@ impl EditedTable {
         for (index, name) in self.source.columns.iter().enumerate() {
             let Some(name) = name else { continue };
             let column = self.column(name)?;
+            if column.fill != ColumnFill::Ordinary {
+                columns.generated.push(index);
+            }
             if column.is_key {
                 columns.key.push(index);
             } else if column.fill == ColumnFill::Ordinary {
@@ -878,6 +883,8 @@ mod tests {
             DuplicableColumns {
                 copied: vec![0],
                 key: vec![2],
+                // SQLite numbers this key itself but doesn't declare it as generated.
+                generated: Vec::new(),
             }
         );
     }

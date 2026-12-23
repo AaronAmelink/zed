@@ -1750,6 +1750,8 @@
   {
     "context": "DatabaseResults > TableView",
     "bindings": {
+      "ctrl-v": "database::PasteCells",
+      "ctrl-f": "buffer_search::Deploy",
       "shift-enter": "database::EditCellInWindow",
       "f5": "database::RefreshResults",
       "ctrl-shift-r": "database::RefreshResults",

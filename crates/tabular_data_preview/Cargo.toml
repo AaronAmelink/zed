@@ -10,7 +10,6 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
-csv.workspace = true
 fuzzy.workspace = true
 gpui.workspace = true
 editor.workspace = true

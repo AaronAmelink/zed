@@ -8,7 +8,7 @@
 //! other producer (e.g. a database result set).
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::RangeInclusive,
     sync::Arc,
     time::{Duration, Instant},
@@ -163,6 +163,10 @@ pub struct TableView {
     pub(crate) header_tooltips: Vec<Vec<SharedString>>,
     pub(crate) embedded_cell: Option<interaction::EmbeddedCell>,
     is_selecting_rows: bool,
+    /// Set while the selection covers whole rows, whichever column the cursor is on.
+    selects_whole_rows: bool,
+    pub(crate) search_matches: HashSet<(usize, usize)>,
+    pub(crate) active_search_match: Option<(usize, usize)>,
 }
 
 impl TableView {
@@ -203,6 +207,9 @@ impl TableView {
             header_tooltips: Vec::new(),
             embedded_cell: None,
             is_selecting_rows: false,
+            selects_whole_rows: false,
+            search_matches: HashSet::default(),
+            active_search_match: None,
         }
     }
 
@@ -407,11 +414,7 @@ impl TableView {
     /// The data indices of the rows that the selection touches, in the order shown.
     pub fn selected_rows(&self) -> Vec<usize> {
         let mapping = self.engine.d2d_mapping();
-        let Some((rows, _)) = self
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.display_bounds(mapping))
-        else {
+        let Some((rows, _)) = self.selection_bounds() else {
             return Vec::new();
         };
         rows.filter_map(|row| Some(mapping.get_data_row(DisplayRow(row))?.0))
@@ -443,56 +446,41 @@ impl TableView {
         }
     }
 
-    /// The text of the selected cells. Several cells are formatted as tab-separated values.
-    pub fn selected_text(&self) -> Option<String> {
+    /// The display rows and columns that the selection covers.
+    pub(crate) fn selection_bounds(
+        &self,
+    ) -> Option<(RangeInclusive<usize>, RangeInclusive<usize>)> {
         let (rows, columns) = self
             .selection
             .as_ref()?
             .display_bounds(self.engine.d2d_mapping())?;
-        self.cells_text(rows, columns)
+        if self.selects_whole_rows {
+            Some((
+                rows,
+                0..=self.engine.contents.number_of_cols.checked_sub(1)?,
+            ))
+        } else {
+            Some((rows, columns))
+        }
     }
 
-    /// The text of every row that the selection touches, as tab-separated values.
+    /// The text of every row that the selection touches, with tabs between cells.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn selected_rows_text(&self) -> Option<String> {
-        let (rows, _) = self
-            .selection
-            .as_ref()?
-            .display_bounds(self.engine.d2d_mapping())?;
-        let last_column = self.engine.contents.number_of_cols.checked_sub(1)?;
-        self.cells_text(rows, 0..=last_column)
-    }
-
-    fn cells_text(
-        &self,
-        rows: RangeInclusive<usize>,
-        columns: RangeInclusive<usize>,
-    ) -> Option<String> {
-        let cell_text = |row: usize, column: usize| {
-            let data_row = self.engine.d2d_mapping().get_data_row(DisplayRow(row))?;
-            let cell = self
-                .engine
-                .contents
-                .get_row(data_row)?
-                .get(AnyColumn(column))?;
-            Some(cell.display_value().cloned().unwrap_or_default())
-        };
-        if rows.start() == rows.end() && columns.start() == columns.end() {
-            return cell_text(*rows.start(), *columns.start()).map(|text| text.to_string());
-        }
-
-        let mut writer = csv::WriterBuilder::new()
-            .delimiter(b'\t')
-            .from_writer(Vec::new());
-        for row in rows {
-            let cells = columns
-                .clone()
-                .map(|column| cell_text(row, column))
-                .collect::<Option<Vec<_>>>()?;
-            writer
-                .write_record(cells.iter().map(AsRef::<str>::as_ref))
-                .ok()?;
-        }
-        String::from_utf8(writer.into_inner().ok()?).ok()
+        let rows = self.selected_rows().into_iter().map(|row| {
+            let cells = self.engine.contents.rows.get(row)?;
+            let texts = (0..self.engine.contents.number_of_cols).map(|column| {
+                let cell = cells.get(AnyColumn(column))?;
+                Some(
+                    cell.display_value()
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            });
+            Some(texts.collect::<Option<Vec<_>>>()?.join("\t"))
+        });
+        Some(rows.collect::<Option<Vec<_>>>()?.join("\n"))
     }
 
     /// Replace the data shown by the grid. Recomputes filter menus and column widths, kicks off the
@@ -587,6 +575,9 @@ impl TableView {
                 // `.measure_all()` pass; exact row heights are re-measured on scrolling.
                 view.list_state
                     .reset_with_uniform_height(visible_rows, view.row_height + px(1.0));
+                if view.has_custom_mouse_actions {
+                    cx.emit(TableViewEvent::RowsReordered);
+                }
                 cx.notify();
             })
             .ok();
@@ -1074,26 +1065,25 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_copied_text(cx: &mut TestAppContext) {
+    fn test_selection_of_cells_and_whole_rows(cx: &mut TestAppContext) {
         let (view, cx) = setup_test_view(cx, 3, 3);
         view.update(cx, |this, cx| {
-            assert_eq!(this.selected_text(), None);
+            assert_eq!(this.selected_cells(), []);
             this.ensure_selection(cx);
-            assert_eq!(this.selected_text().as_deref(), Some("val"));
-            assert_eq!(
-                this.selected_rows_text().as_deref(),
-                Some("val\tval\tval\n")
-            );
+            assert_eq!(this.selected_cells(), [(0, 0)]);
         });
 
         mouse_drag_cell(&view, 1, 1, cx);
         view.update(cx, |this, cx| {
-            assert_eq!(
-                this.selected_text().as_deref(),
-                Some("val\tval\nval\tval\n")
-            );
+            assert_eq!(this.selected_cells(), [(0, 0), (0, 1), (1, 0), (1, 1)]);
+            this.set_whole_row_selection(true, cx);
+            assert_eq!(this.selection_size(), Some((2, 3)));
+            this.swap_selection_ends(cx);
+            assert_eq!(this.focused_cell(), Some((0, 0)));
+            assert_eq!(this.selection_size(), Some((2, 3)));
+            this.set_whole_row_selection(false, cx);
             this.collapse_selection(cx);
-            assert_eq!(this.selected_text().as_deref(), Some("val"));
+            assert_eq!(this.selected_cells(), [(0, 0)]);
         });
     }
 
@@ -1105,7 +1095,7 @@ mod tests {
             this.ensure_selection(cx);
             assert_eq!(this.focused_cell(), Some((0, 0)));
             this.set_cell_texts([(0, 1, "edited".into()), (9, 9, "ignored".into())], cx);
-            assert_eq!(this.selected_rows_text().as_deref(), Some("val\tedited\n"));
+            assert_eq!(this.selected_rows_text().as_deref(), Some("val\tedited"));
         });
     }
 
@@ -1129,7 +1119,7 @@ mod tests {
             this.remove_rows(&BTreeSet::from([0, 2]), cx);
             assert_eq!(this.visible_rows(), [0, 1]);
             assert_eq!(this.focused_cell(), Some((0, 0)));
-            assert_eq!(this.selected_text().as_deref(), Some("val"));
+            assert_eq!(this.selected_cells(), [(0, 0)]);
         });
     }
 

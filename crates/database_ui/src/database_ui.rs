@@ -2,6 +2,7 @@
 
 mod cell_editor;
 mod change_review;
+mod clipboard_text;
 mod completions;
 mod connection_form;
 mod connection_store;
@@ -18,7 +19,9 @@ mod results_view;
 mod safeguards;
 mod staged_changes;
 
-use gpui::{App, EntityId, WeakEntity, actions};
+use gpui::{Action, App, EntityId, WeakEntity, actions};
+use schemars::JsonSchema;
+use serde::Deserialize;
 use workspace::{Workspace, item::Item};
 
 pub use credentials::DatabaseCredentialsProvider;
@@ -54,6 +57,36 @@ actions!(
         CancelQuery,
         /// Starts or stops extending the selection in the query results.
         ToggleVisualMode,
+        /// Starts or stops selecting whole rows of the query results.
+        ToggleVisualLineMode,
+        /// Moves the cursor to the opposite corner of the selection.
+        SwapSelectionCorner,
+        /// Forgets the typed count and leaves visual mode.
+        ClearCount,
+        /// Moves to the next cell, continuing on the next row.
+        NextCell,
+        /// Moves to the previous cell, continuing on the previous row.
+        PreviousCell,
+        /// Edits the first editable cell of the row.
+        EditFirstCell,
+        /// Edits the last editable cell of the row.
+        EditLastCell,
+        /// Types a new value for the first editable cell of the row.
+        ReplaceRow,
+        /// Sets the focused or selected cells to NULL, or back to the default in a new row.
+        ClearCells,
+        /// Stages a new row and edits its first cell.
+        OpenRow,
+        /// Adds to the number in the focused cell.
+        IncrementCell,
+        /// Subtracts from the number in the focused cell.
+        DecrementCell,
+        /// Makes the last change again at the cursor.
+        RepeatLastChange,
+        /// Stages the rows or cells on the clipboard.
+        PasteCells,
+        /// Searches the results for the value of the focused cell.
+        SearchForCell,
         /// Copies the selected cells of the query results.
         CopyCells,
         /// Copies the selected rows of the query results.
@@ -99,9 +132,39 @@ actions!(
     ]
 );
 
+/// Adds a digit to the count of the next command in the query results.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, Action)]
+#[action(namespace = database)]
+pub struct PushCount(pub usize);
+
+/// Which rows a command covers, starting at the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RowMotion {
+    Down,
+    Up,
+    Last,
+    First,
+}
+
+/// Stages the deletion of the rows from the cursor to where the motion goes.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, Action)]
+#[action(namespace = database)]
+pub struct DeleteRowsTo {
+    pub motion: RowMotion,
+}
+
+/// Copies the rows from the cursor to where the motion goes.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, Action)]
+#[action(namespace = database)]
+pub struct CopyRowsTo {
+    pub motion: RowMotion,
+}
+
 pub fn init(cx: &mut App) {
     credentials::move_development_credentials(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(results_view::submit_search);
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<DatabasePanel>(window, cx);
         });

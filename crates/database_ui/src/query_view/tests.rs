@@ -2,8 +2,10 @@ mod workflows;
 
 use super::*;
 use crate::{
-    CopyRows, ToggleVisualMode, cell_editor::CellEditor, database_panel::DatabasePanel,
-    results_view::ResultsStatus,
+    CopyRows, ToggleVisualMode,
+    cell_editor::CellEditor,
+    database_panel::DatabasePanel,
+    results_view::{ResultsStatus, vim::Mode},
 };
 use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
 use project::FakeFs;
@@ -347,12 +349,12 @@ async fn test_vim_keys(cx: &mut TestAppContext) {
         assert!(results.table.focus_handle(cx).is_focused(window));
     });
     cx.simulate_keystrokes("j y y");
-    assert_eq!(copied(cx), "1\tNULL\n");
+    assert_eq!(copied(cx), "1,\n");
     cx.simulate_keystrokes("l y l");
-    assert_eq!(copied(cx), "NULL");
+    assert_eq!(copied(cx), "");
     cx.simulate_keystrokes("g g 0 v shift-g y");
     assert_eq!(copied(cx), "0\n1\n2\n");
-    results.read_with(cx, |results, _| assert!(!results.is_visual_mode));
+    results.read_with(cx, |results, _| assert_eq!(results.mode, Mode::Normal));
 
     cx.simulate_keystrokes("ctrl-w k");
     assert_editor_focused(&view, cx);
@@ -394,14 +396,14 @@ async fn test_focusing_results_before_they_are_sorted_selects_a_cell(cx: &mut Te
 
     results.update_in(cx, |results, window, cx| {
         window.dispatch_action(Box::new(ToggleVisualMode), cx);
-        assert!(!results.is_visual_mode);
+        assert_eq!(results.mode, Mode::Normal);
     });
     cx.run_until_parked();
-    results.read_with(cx, |results, _| assert!(results.is_visual_mode));
+    results.read_with(cx, |results, _| assert_eq!(results.mode, Mode::Visual));
     cx.update(|window, cx| window.dispatch_action(Box::new(CopyRows), cx));
     cx.run_until_parked();
-    results.read_with(cx, |results, _| assert!(!results.is_visual_mode));
-    assert_eq!(copied(cx), "0\tNULL\n");
+    results.read_with(cx, |results, _| assert_eq!(results.mode, Mode::Normal));
+    assert_eq!(copied(cx), "0,\n");
 }
 
 #[gpui::test]

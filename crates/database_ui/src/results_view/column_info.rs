@@ -11,6 +11,7 @@ use super::ResultsView;
 impl ResultsView {
     pub(super) fn load_column_details(&mut self, cx: &mut Context<Self>) {
         self.column_details.clear();
+        self.duplicable = None;
         self.column_details_task = None;
         self.table
             .update(cx, |table, cx| table.set_header_tooltips(Vec::new(), cx));
@@ -22,18 +23,33 @@ impl ResultsView {
         let client = self.connection.client.clone();
         let statement = self.statement.clone();
         let columns = self.columns.clone();
-        // A session of its own can't disturb a transaction that is open in the shared one.
-        let details = Tokio::spawn_result(cx, async move {
-            client
+        // Sessions of their own can't disturb a transaction that is open in the shared one.
+        let catalog = Tokio::spawn(cx, async move {
+            let details = client
                 .column_details(&QuerySession::default(), &statement, &columns)
                 .await
+                .context("loading column details")
+                .log_err();
+            let duplicable = client
+                .duplicable_columns(&QuerySession::default(), &statement, &columns)
+                .await
+                .context("finding the columns of the table")
+                .log_err();
+            (details, duplicable)
         });
         self.column_details_task = Some(cx.spawn(async move |this, cx| {
-            let Some(details) = details.await.context("loading column details").log_err() else {
+            let Some((details, duplicable)) =
+                catalog.await.context("loading column details").log_err()
+            else {
                 return;
             };
-            this.update(cx, |this, cx| this.show_column_details(details, cx))
-                .log_err();
+            this.update(cx, |this, cx| {
+                this.duplicable = duplicable;
+                if let Some(details) = details {
+                    this.show_column_details(details, cx);
+                }
+            })
+            .log_err();
         }));
     }
 

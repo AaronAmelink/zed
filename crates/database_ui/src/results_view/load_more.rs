@@ -6,6 +6,7 @@ use database_client::{MAX_QUERY_ROWS, QueryOutput, QuerySession, can_rerun};
 use gpui::{Context, PromptLevel, Window};
 use gpui_tokio::Tokio;
 use util::ResultExt as _;
+use workspace::searchable::SearchEvent;
 
 use super::{ResultsStatus, ResultsView, shared_rows, summary, table_contents, table_rows};
 use crate::{LoadMoreRows, RefreshResults, query_history, staged_changes::StagedChanges};
@@ -168,6 +169,7 @@ impl ResultsView {
                 table.replace_rows(rows, cx);
                 table.ensure_selection(cx);
             });
+            cx.emit(SearchEvent::MatchesInvalidated);
         } else {
             self.columns = output.columns;
             let contents = table_contents(&self.columns, &self.rows);

@@ -39,7 +39,7 @@ use language::{CursorShape, Point, Selection, SelectionGoal, TransactionId};
 pub use mode_indicator::ModeIndicator;
 use motion::Motion;
 use multi_buffer::ToPoint as _;
-use normal::search::SearchSubmit;
+pub use normal::search::SearchSubmit;
 use object::Object;
 use schemars::JsonSchema;
 use search::BufferSearchBar;

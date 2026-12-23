@@ -41,6 +41,7 @@ pub struct ResizableColumnsState {
     /// How far from the divider the drag started.
     grab_offset: Pixels,
     pressed_at: Pixels,
+    width_at_drag_start: Pixels,
 }
 
 impl ResizableColumnsState {
@@ -62,6 +63,7 @@ impl ResizableColumnsState {
             dragged_divider: None,
             grab_offset: px(0.),
             pressed_at: px(0.),
+            width_at_drag_start: px(0.),
         }
     }
 
@@ -134,6 +136,16 @@ impl ResizableColumnsState {
             .iter()
             .map(|w| w.to_pixels(rem_size))
             .fold(px(0.), |acc, x| acc + x)
+    }
+
+    /// The empty space to keep after the columns while a divider is dragged. Without it, a table
+    /// that is scrolled to its end would scroll back as a column shrinks, and the divider would
+    /// no longer be under the pointer.
+    fn drag_slack(&self, rem_size: Pixels) -> Pixels {
+        if self.dragged_divider.is_none() {
+            return px(0.);
+        }
+        (self.width_at_drag_start - self.scrollable_width(0, rem_size)).max(px(0.))
     }
 
     fn apply_min_size(
@@ -737,7 +749,10 @@ pub fn render_table_row(
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
             .flex()
-            .child(render_section(Box::new(scrollable_cells.into_iter())));
+            .child(render_section(Box::new(scrollable_cells.into_iter())))
+            .when(table_context.drag_slack > px(0.), |section| {
+                section.child(div().flex_shrink_0().w(table_context.drag_slack))
+            });
 
         if let Some(ref handle) = table_context.h_scroll_handle {
             scrollable_section = scrollable_section.track_scroll(handle);
@@ -852,7 +867,10 @@ pub fn render_table_header(
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
             .flex()
-            .child(inner);
+            .child(inner)
+            .when(table_context.drag_slack > px(0.), |section| {
+                section.child(div().flex_shrink_0().w(table_context.drag_slack))
+            });
 
         if let Some(ref handle) = table_context.h_scroll_handle {
             scrollable_section = scrollable_section.track_scroll(handle);
@@ -905,6 +923,7 @@ pub struct TableRenderContext {
     /// When `pinned_cols > 0`, each row's scrollable section tracks this handle so all rows
     /// scroll together without requiring per-scroll re-renders.
     pub h_scroll_handle: Option<ScrollHandle>,
+    drag_slack: Pixels,
 }
 
 impl TableRenderContext {
@@ -924,6 +943,7 @@ impl TableRenderContext {
             pinned_cols: table.pinned_cols,
             column_filter: table.column_filter.clone(),
             h_scroll_handle,
+            drag_slack: px(0.),
         }
     }
 
@@ -940,6 +960,7 @@ impl TableRenderContext {
             pinned_cols: 0,
             column_filter: None,
             h_scroll_handle: None,
+            drag_slack: px(0.),
         }
     }
 
@@ -1047,7 +1068,8 @@ fn render_resize_handles_resizable(
     }
 
     let pinned_width = state.pinned_width(pinned_cols, rem_size);
-    let total_scrollable_width = state.scrollable_width(pinned_cols, rem_size);
+    let total_scrollable_width =
+        state.scrollable_width(pinned_cols, rem_size) + state.drag_slack(rem_size);
 
     // Non-interactive: pinned columns don't visually shift with scroll, so resizing them would
     // need separate drag-math from the scrollable columns. Header double-click reset still works.
@@ -1135,7 +1157,10 @@ impl RenderOnce for Table {
             None
         };
 
-        let table_context = TableRenderContext::new(&self, h_scroll_handle.clone(), cx);
+        let mut table_context = TableRenderContext::new(&self, h_scroll_handle.clone(), cx);
+        if let ColumnWidthConfig::Resizable(columns_state) = &self.column_width_config {
+            table_context.drag_slack = columns_state.read(cx).drag_slack(window.rem_size());
+        }
 
         let fit_handles = interaction_state.as_ref().and_then(|_| {
             match (&self.column_width_config, self.on_fit_column.take()) {

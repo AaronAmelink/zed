@@ -1,6 +1,7 @@
 //! Drives the grid with keystrokes against a real SQLite database.
 
 mod table;
+mod vim;
 
 use std::time::Duration;
 
@@ -266,7 +267,7 @@ async fn test_inserts_duplicates_and_deletes_rows(cx: &mut TestAppContext) {
     create_users(&view, cx).await;
     let results = open_results(&view, &workspace, SELECT_USERS, cx).await;
 
-    cx.simulate_keystrokes("o");
+    cx.simulate_keystrokes("o enter");
     assert_eq!(
         shown(&results, cx),
         ["0\tAda", "1\tBob", "DEFAULT\tDEFAULT"]
@@ -289,15 +290,15 @@ async fn test_inserts_duplicates_and_deletes_rows(cx: &mut TestAppContext) {
     assert_eq!(change_count(&results, cx), 2);
     cx.simulate_keystrokes("d d");
     assert_eq!(change_count(&results, cx), 1);
-    cx.simulate_keystrokes("g g v j d");
+    cx.simulate_keystrokes("g g shift-v j d");
     assert_eq!(change_count(&results, cx), 3);
-    results.read_with(cx, |results, _| assert!(!results.is_visual_mode));
+    results.read_with(cx, |results, _| assert_eq!(results.mode, Mode::Normal));
     cx.simulate_keystrokes("u g g d d");
     assert_eq!(change_count(&results, cx), 2);
 
     // Yanking still works next to duplicating.
     cx.simulate_keystrokes("y y");
-    assert_eq!(copied(cx), "0\tAda\n");
+    assert_eq!(copied(cx), "0,Ada\n");
 
     cx.simulate_keystrokes("ctrl-s");
     let statements = wait_for_review(&workspace, cx);
@@ -327,7 +328,7 @@ async fn test_adds_the_first_row_of_an_empty_table(cx: &mut TestAppContext) {
     let results = open_results(&view, &workspace, SELECT_USERS, cx).await;
     assert!(shown(&results, cx).is_empty());
 
-    cx.simulate_keystrokes("o");
+    cx.simulate_keystrokes("o enter");
     assert_eq!(shown(&results, cx), ["DEFAULT\tDEFAULT"]);
     edit_cell("7", cx);
     cx.simulate_keystrokes("l");
@@ -389,7 +390,7 @@ async fn test_edits_the_row_that_a_sorted_grid_shows(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("o");
+    cx.simulate_keystrokes("o enter");
     assert_eq!(
         shown(&results, cx),
         ["1\tBob", "0\tAda", "DEFAULT\tDEFAULT"]
@@ -588,7 +589,7 @@ async fn test_exports_the_rows_as_shown(cx: &mut TestAppContext) {
             .update(cx, |table, cx| table.sort_descending(0, cx));
     });
     cx.run_until_parked();
-    cx.simulate_keystrokes("o");
+    cx.simulate_keystrokes("o enter");
 
     let choose_format = |downs: usize, keys: &str, cx: &mut VisualTestContext| {
         cx.simulate_keystrokes(keys);

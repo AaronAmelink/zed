@@ -4806,6 +4806,7 @@ dependencies = [
  "collections",
  "command_palette",
  "credentials_provider",
+ "csv",
  "database_client",
  "db",
  "editor",
@@ -4821,6 +4822,9 @@ dependencies = [
  "paths",
  "picker",
  "project",
+ "schemars 1.0.4",
+ "search",
+ "serde",
  "serde_json",
  "settings",
  "shellexpand",
@@ -19055,7 +19059,6 @@ name = "tabular_data_preview"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "csv",
  "editor",
  "fuzzy",
  "gpui",

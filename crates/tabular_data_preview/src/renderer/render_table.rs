@@ -115,10 +115,7 @@ impl TableView {
         let data_row = this.engine.d2d_mapping().get_data_row(display_row)?;
         let row = this.engine.contents.get_row(data_row)?;
 
-        let selection_bounds = this
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.display_bounds(this.engine.d2d_mapping()));
+        let selection_bounds = this.selection_bounds();
 
         let mut elements = Vec::with_capacity(cols);
         let row_identifier = this.create_row_identifier_cell(display_row, data_row, cx)?;
@@ -185,10 +182,15 @@ impl TableView {
             let has_highlight =
                 |highlight| row_highlight == Some(highlight) || cell_highlight == Some(highlight);
 
-            let cell_bg = if is_focus_cell {
+            let position = (data_row.0, col.0);
+            let cell_bg = if this.active_search_match == Some(position) {
+                Some(cx.theme().colors().search_active_match_background)
+            } else if is_focus_cell {
                 Some(cx.theme().colors().element_selected)
             } else if is_in_selection {
                 Some(cx.theme().colors().element_hover)
+            } else if this.search_matches.contains(&position) {
+                Some(cx.theme().colors().search_match_background)
             } else {
                 cell_highlight
                     .and_then(|highlight| highlight_background(highlight, cx))

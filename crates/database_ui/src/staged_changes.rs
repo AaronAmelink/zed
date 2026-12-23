@@ -115,16 +115,18 @@ impl StagedChanges {
         self.inserted.iter().map(|row| &row.values)
     }
 
-    /// Stages values as one step. `original` is what the result holds, or `None` for a new row.
+    /// Stages values as one step and returns whether that changed anything. A value of `None`
+    /// returns the cell to how the result or an empty new row has it. `original` is what the
+    /// result holds, or `None` for a new row.
     pub fn set_cells<'a>(
         &mut self,
-        cells: impl IntoIterator<Item = (usize, usize, Value, Option<&'a Value>)>,
-    ) {
+        cells: impl IntoIterator<Item = (usize, usize, Option<Value>, Option<&'a Value>)>,
+    ) -> bool {
         let operations = cells
             .into_iter()
             .filter_map(|(row, column, value, original)| {
                 let id = self.row_id(row)?;
-                let value = (original != Some(&value)).then_some(value);
+                let value = value.filter(|value| original != Some(value));
                 (self.value(row, column) != value.as_ref()).then_some(Operation::SetCell {
                     row: id,
                     column,
@@ -132,24 +134,50 @@ impl StagedChanges {
                 })
             })
             .collect();
-        self.apply(operations);
+        self.apply(operations)
     }
 
     #[cfg(test)]
     fn set_cell(&mut self, row: usize, column: usize, value: Value, original: Option<&Value>) {
-        self.set_cells([(row, column, value, original)]);
+        self.set_cells([(row, column, Some(value), original)]);
     }
 
     /// Stages a new row and returns its data index.
     pub fn insert(&mut self, values: InsertedValues) -> usize {
-        let id = self.next_insert_id;
-        self.next_insert_id += 1;
-        let position = self.inserted.len();
-        self.apply(vec![Operation::AddInsert {
-            position,
-            row: InsertedRow { id, values },
-        }]);
-        self.existing_rows + position
+        self.insert_rows(vec![values])
+    }
+
+    /// Stages new rows as one step and returns the data index of the first.
+    pub fn insert_rows(&mut self, rows: Vec<InsertedValues>) -> usize {
+        let first = self.inserted.len();
+        let operations = rows
+            .into_iter()
+            .enumerate()
+            .map(|(offset, values)| {
+                let id = self.next_insert_id;
+                self.next_insert_id += 1;
+                Operation::AddInsert {
+                    position: first + offset,
+                    row: InsertedRow { id, values },
+                }
+            })
+            .collect();
+        self.apply(operations);
+        self.existing_rows + first
+    }
+
+    /// Makes the last step part of the one before it.
+    pub fn merge_last_steps(&mut self) {
+        let Some(mut last) = self.undo_steps.pop() else {
+            return;
+        };
+        match self.undo_steps.pop() {
+            Some(previous) => {
+                last.extend(previous);
+                self.undo_steps.push(last);
+            }
+            None => self.undo_steps.push(last),
+        }
     }
 
     /// Deletes the rows, dropping those that are new. If all of them are already staged for
@@ -242,13 +270,14 @@ impl StagedChanges {
         }
     }
 
-    fn apply(&mut self, operations: Vec<Operation>) {
+    fn apply(&mut self, operations: Vec<Operation>) -> bool {
         if operations.is_empty() {
-            return;
+            return false;
         }
         let inverse = self.perform(operations);
         self.undo_steps.push(inverse);
         self.redo_steps.clear();
+        true
     }
 
     /// Performs the operations and returns those that revert them.
@@ -445,5 +474,22 @@ mod tests {
                 (3, RowChange::Insert { values: Vec::new() }),
             ]
         );
+    }
+
+    #[test]
+    fn test_commands_are_one_step() {
+        let mut staged = StagedChanges::new(1);
+        let row = staged.insert_rows(vec![InsertedValues::new(), InsertedValues::new()]);
+        assert_eq!(row, 1);
+        assert!(staged.set_cells([(2, 0, Some(text("a")), None)]));
+        staged.merge_last_steps();
+        assert!(!staged.set_cells([(2, 0, Some(text("a")), None)]));
+        assert!(staged.undo());
+        assert!(staged.is_empty());
+        assert!(staged.redo());
+        assert_eq!(staged.inserted_rows().count(), 2);
+        assert_eq!(staged.value(2, 0), Some(&text("a")));
+        assert!(staged.set_cells([(2, 0, None, None)]));
+        assert_eq!(staged.value(2, 0), None);
     }
 }

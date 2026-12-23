@@ -6,6 +6,7 @@ use ui::SharedString;
 
 use super::{CellSelection, TableView};
 use crate::{
+    MoveUnit, NavigationDirection,
     table_data_engine::sorting_by_column::{AppliedSorting, SortDirection},
     types::{AnyColumn, DataCellId, DataRow, DisplayRow},
 };
@@ -31,6 +32,8 @@ pub enum TableViewEvent {
         row: usize,
         shift: bool,
     },
+    /// Sorting or filtering changed which rows are shown, or their order.
+    RowsReordered,
 }
 
 pub(crate) struct EmbeddedCell {
@@ -92,11 +95,7 @@ impl TableView {
     /// The selected cells by data row and column, in the order shown.
     pub fn selected_cells(&self) -> Vec<(usize, usize)> {
         let mapping = self.engine.d2d_mapping();
-        let Some((rows, columns)) = self
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.display_bounds(mapping))
-        else {
+        let Some((rows, columns)) = self.selection_bounds() else {
             return Vec::new();
         };
         rows.filter_map(|row| mapping.get_data_row(DisplayRow(row)))
@@ -106,11 +105,121 @@ impl TableView {
 
     /// How many rows and columns are selected.
     pub fn selection_size(&self) -> Option<(usize, usize)> {
-        let (rows, columns) = self
-            .selection
-            .as_ref()?
-            .display_bounds(self.engine.d2d_mapping())?;
+        let (rows, columns) = self.selection_bounds()?;
         Some((rows.count(), columns.count()))
+    }
+
+    pub fn set_whole_row_selection(&mut self, selects_whole_rows: bool, cx: &mut Context<Self>) {
+        self.selects_whole_rows = selects_whole_rows;
+        cx.notify();
+    }
+
+    /// Puts the cursor on the other end of the selection.
+    pub fn swap_selection_ends(&mut self, cx: &mut Context<Self>) {
+        if let Some(selection) = &mut self.selection {
+            std::mem::swap(&mut selection.anchor, &mut selection.focus);
+            cx.notify();
+        }
+    }
+
+    /// Moves the cursor `count` times. With a count, moving to the first or last row goes to the
+    /// row of that number instead.
+    pub fn move_cursor(
+        &mut self,
+        direction: NavigationDirection,
+        unit: MoveUnit,
+        count: usize,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_vertical = matches!(
+            direction,
+            NavigationDirection::Up | NavigationDirection::Down
+        );
+        if unit == MoveUnit::Edge && is_vertical {
+            let column = self.selection.map_or(0, |selection| selection.focus.col.0);
+            self.move_to_position(count.saturating_sub(1), column, extend, window, cx);
+            return;
+        }
+        let reachable =
+            self.engine.d2d_mapping().visible_row_count() + self.engine.contents.number_of_cols;
+        for _ in 0..count.min(reachable) {
+            self.navigate(direction, unit, extend, window, cx);
+        }
+    }
+
+    /// Moves the cursor by cells, continuing on the neighboring row at the end of one.
+    pub fn move_across_cells(
+        &mut self,
+        is_forward: bool,
+        count: usize,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let column_count = self.engine.contents.number_of_cols;
+        let cell_count = self.engine.d2d_mapping().visible_row_count() * column_count;
+        let Some(focus) = self.selection.map(|selection| selection.focus) else {
+            return;
+        };
+        let Some(DisplayRow(row)) = self.engine.d2d_mapping().get_display_row(focus.row) else {
+            return;
+        };
+        let position = row * column_count + focus.col.0;
+        let position = if is_forward {
+            position
+                .saturating_add(count)
+                .min(cell_count.saturating_sub(1))
+        } else {
+            position.saturating_sub(count)
+        };
+        self.move_to_position(
+            position / column_count,
+            position % column_count,
+            extend,
+            window,
+            cx,
+        );
+    }
+
+    fn move_to_position(
+        &mut self,
+        display_row: usize,
+        column: usize,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mapping = self.engine.d2d_mapping();
+        let Some(last_row) = mapping.visible_row_count().checked_sub(1) else {
+            return;
+        };
+        let display_row = display_row.min(last_row);
+        let Some(row) = mapping.get_data_row(DisplayRow(display_row)) else {
+            return;
+        };
+        let cell = DataCellId::new(row, AnyColumn(column));
+        let anchor = self
+            .selection
+            .filter(|_| extend)
+            .map_or(cell, |selection| selection.anchor);
+        self.selection = Some(CellSelection::new(anchor, cell));
+        self.scroll_to_reveal_row(display_row, NavigationDirection::Down);
+        self.scroll_to_reveal_column(column, window, cx);
+        cx.notify();
+    }
+
+    /// Marks the cells that a search found, by data row and column.
+    pub fn set_search_matches(
+        &mut self,
+        matches: impl IntoIterator<Item = (usize, usize)>,
+        active: Option<(usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_matches = matches.into_iter().collect();
+        self.active_search_match = active;
+        cx.notify();
     }
 
     pub fn has_column_filter(&self, column: usize) -> bool {

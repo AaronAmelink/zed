@@ -100,6 +100,8 @@ pub(super) fn render_fit_handles(
                         let columns_state = columns_state.clone();
                         move |_, offset, window, cx| {
                             columns_state.update(cx, |state, cx| {
+                                state.width_at_drag_start =
+                                    state.scrollable_width(0, window.rem_size());
                                 state.dragged_divider = Some(column);
                                 // The offset is measured after the pointer has already moved.
                                 let moved = window.mouse_position().x - state.pressed_at;
@@ -146,7 +148,7 @@ pub(super) fn render_fit_handles(
 
     let inner = div()
         .relative()
-        .w(state.scrollable_width(pinned_cols, rem_size))
+        .w(state.scrollable_width(pinned_cols, rem_size) + state.drag_slack(rem_size))
         .h_full()
         .children(handles);
 

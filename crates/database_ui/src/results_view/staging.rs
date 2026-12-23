@@ -7,11 +7,11 @@ use gpui_tokio::Tokio;
 use tabular_data_preview::{Highlight, Highlights, types::TableCell};
 use ui::table_row::TableRow;
 use util::ResultExt as _;
-use workspace::item::ItemEvent;
+use workspace::{item::ItemEvent, searchable::SearchEvent};
 
-use super::{ResultsView, cell_text};
+use super::{ResultsView, cell_text, vim::Mode};
 use crate::{
-    DeleteRows, DiscardChanges, DuplicateRow, NewRow, RedoChange, UndoChange,
+    DiscardChanges, DuplicateRow, NewRow, RedoChange, UndoChange,
     staged_changes::{InsertedValues, StagedChanges, Value},
 };
 
@@ -25,15 +25,16 @@ impl ResultsView {
         value: Value,
         cx: &mut Context<Self>,
     ) {
-        self.stage_values(vec![(row, column, value)], cx);
+        self.stage_cells(vec![(row, column, Some(value))], cx);
     }
 
-    /// Stages the values as one step that can be undone.
-    pub(super) fn stage_values(
+    /// Stages the values as one step that can be undone, and returns whether that changed
+    /// anything. `None` returns a cell to how the result or an empty new row has it.
+    pub(super) fn stage_cells(
         &mut self,
-        values: Vec<(usize, usize, Value)>,
+        values: Vec<(usize, usize, Option<Value>)>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let originals = values
             .iter()
             .map(|(row, column, _)| {
@@ -43,17 +44,18 @@ impl ResultsView {
                     .map(|cell| cell.as_ref().map(|text| text.to_string()))
             })
             .collect::<Vec<_>>();
-        self.staged.set_cells(
+        let is_changed = self.staged.set_cells(
             values
                 .into_iter()
                 .zip(&originals)
                 .map(|((row, column, value), original)| (row, column, value, original.as_ref())),
         );
         self.sync_table(cx);
+        is_changed
     }
 
     /// Returns whether rows can be added and removed, and says why if not.
-    fn can_change_rows(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn can_change_rows(&mut self, cx: &mut Context<Self>) -> bool {
         if self.is_occupied(cx) {
             return false;
         }
@@ -76,14 +78,14 @@ impl ResultsView {
         }
     }
 
-    fn insert_row(
+    pub(super) fn insert_row(
         &mut self,
         values: InsertedValues,
         focused_column: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_visual_mode {
+        if self.mode != Mode::Normal {
             self.leave_visual_mode(cx);
         }
         let row = self.staged.insert(values);
@@ -143,24 +145,6 @@ impl ResultsView {
         }));
     }
 
-    pub(super) fn delete_rows(
-        &mut self,
-        _: &DeleteRows,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.finish_cell_input(window, cx);
-        if !self.can_change_rows(cx) {
-            return;
-        }
-        let rows = self.table.read(cx).selected_rows();
-        if self.is_visual_mode {
-            self.leave_visual_mode(cx);
-        }
-        self.staged.toggle_deleted(&rows);
-        self.sync_table(cx);
-    }
-
     pub(super) fn undo_change(
         &mut self,
         _: &UndoChange,
@@ -168,10 +152,11 @@ impl ResultsView {
         cx: &mut Context<Self>,
     ) {
         self.finish_cell_input(window, cx);
+        let count = self.take_count().unwrap_or(1);
         if self.is_occupied(cx) {
             return;
         }
-        if self.staged.undo() {
+        if (0..count).take_while(|_| self.staged.undo()).count() > 0 {
             self.sync_table(cx);
         } else {
             self.report("Nothing to undo", cx);
@@ -185,10 +170,11 @@ impl ResultsView {
         cx: &mut Context<Self>,
     ) {
         self.finish_cell_input(window, cx);
+        let count = self.take_count().unwrap_or(1);
         if self.is_occupied(cx) {
             return;
         }
-        if self.staged.redo() {
+        if (0..count).take_while(|_| self.staged.redo()).count() > 0 {
             self.sync_table(cx);
         } else {
             self.report("Nothing to redo", cx);
@@ -282,6 +268,7 @@ impl ResultsView {
             table.set_highlights(highlights, cx);
         });
         cx.emit(ItemEvent::UpdateTab);
+        cx.emit(SearchEvent::MatchesInvalidated);
         cx.notify();
     }
 }

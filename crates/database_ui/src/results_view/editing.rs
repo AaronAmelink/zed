@@ -8,6 +8,7 @@ use util::ResultExt as _;
 use super::{
     ResultsView,
     cell_input::{Caret, CellInput, CellInputEvent, Movement},
+    vim::{Change, Mode},
 };
 use crate::{
     EditCell, EditCellAtEnd, EditCellAtStart, EditCellInWindow, ReplaceCell, SaveNull,
@@ -22,7 +23,33 @@ pub(crate) struct ActiveCellInput {
     input: Entity<CellInput>,
     row: usize,
     column: usize,
+    scope: InputScope,
     _subscription: Subscription,
+}
+
+/// What the value typed into one cell is for.
+struct InputScope {
+    /// The cells that get the value.
+    targets: Vec<(usize, usize)>,
+    /// The extent of what was selected, for repeating the change.
+    rows: usize,
+    columns: usize,
+    /// How many of the selected cells can't be edited.
+    refused: usize,
+    /// Set for the first value of a row that was just added, which is one change with it.
+    is_new_row: bool,
+}
+
+impl InputScope {
+    fn cell(row: usize, column: usize) -> Self {
+        Self {
+            targets: vec![(row, column)],
+            rows: 1,
+            columns: 1,
+            refused: 0,
+            is_new_row: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,7 +89,52 @@ impl ResultsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit_focused_cell(EditStart::Empty, window, cx);
+        if self.mode == Mode::Normal {
+            self.edit_focused_cell(EditStart::Empty, window, cx);
+        } else {
+            self.replace_selection(window, cx);
+        }
+    }
+
+    /// Types one value for every selected cell, in the cell of the cursor.
+    fn replace_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_cell_input(window, cx);
+        let table = self.table.read(cx);
+        let cells = table.selected_cells();
+        let focused = table.focused_cell();
+        let (rows, columns) = table.selection_size().unwrap_or((1, 1));
+        self.leave_visual_mode(cx);
+        let (targets, refusal) = self.editable_cells(cells, cx);
+        let anchor = focused
+            .filter(|cell| targets.contains(cell))
+            .or_else(|| targets.first().copied());
+        let Some((row, column)) = anchor else {
+            self.report_refused(0, refusal, cx);
+            return;
+        };
+        let scope = InputScope {
+            refused: rows * columns - targets.len(),
+            targets,
+            rows,
+            columns,
+            is_new_row: false,
+        };
+        self.open_input(row, column, EditStart::Empty, scope, window, cx);
+    }
+
+    /// Types the first value of a new row, to be undone along with the row.
+    pub(super) fn edit_new_row(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = InputScope {
+            is_new_row: true,
+            ..InputScope::cell(row, column)
+        };
+        self.open_input(row, column, EditStart::Empty, scope, window, cx);
     }
 
     pub(super) fn edit_cell_in_window(
@@ -130,6 +202,25 @@ impl ResultsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_input(
+            row,
+            column,
+            start,
+            InputScope::cell(row, column),
+            window,
+            cx,
+        );
+    }
+
+    fn open_input(
+        &mut self,
+        row: usize,
+        column: usize,
+        start: EditStart,
+        scope: InputScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_cell_input(window, cx);
         if self.is_occupied(cx)
             || column >= self.columns.len()
@@ -137,7 +228,7 @@ impl ResultsView {
         {
             return;
         }
-        if self.is_visual_mode {
+        if self.mode != Mode::Normal {
             self.leave_visual_mode(cx);
         }
         self.table
@@ -184,6 +275,7 @@ impl ResultsView {
             input,
             row,
             column,
+            scope,
             _subscription: subscription,
         });
         cx.notify();
@@ -201,11 +293,20 @@ impl ResultsView {
             return;
         };
         let (row, column) = (active.row, active.column);
+        let is_new_row = active.scope.is_new_row;
+        let is_single_cell = active.scope.targets.len() == 1;
         self.close_cell_input(active, value.clone(), window, cx);
         if let Some(movement) = *movement
+            && is_single_cell
             && let Some((row, column)) = self.neighboring_editable_cell(row, column, movement, cx)
         {
-            self.start_editing(row, column, EditStart::Value(Caret::SelectAll), window, cx);
+            // Filling in a new row cell by cell is still one change with adding it.
+            let scope = InputScope {
+                is_new_row,
+                ..InputScope::cell(row, column)
+            };
+            let start = EditStart::Value(Caret::SelectAll);
+            self.open_input(row, column, start, scope, window, cx);
         }
     }
 
@@ -233,9 +334,34 @@ impl ResultsView {
             window.focus(&self.table.focus_handle(cx), cx);
         }
         if let Some(value) = value {
-            self.stage_value(active.row, active.column, value, cx);
+            self.stage_typed_value(active.scope, value, cx);
         }
         cx.notify();
+    }
+
+    fn stage_typed_value(&mut self, scope: InputScope, value: Value, cx: &mut Context<Self>) {
+        self.last_change = Some(Change::Replace {
+            value: value.clone(),
+            rows: scope.rows,
+            columns: scope.columns,
+        });
+        let changed = scope.targets.len();
+        let cells = scope
+            .targets
+            .into_iter()
+            .map(|(row, column)| (row, column, Some(value.clone())))
+            .collect();
+        if self.stage_cells(cells, cx) && scope.is_new_row {
+            self.staged.merge_last_steps();
+        }
+        if scope.refused > 0 {
+            let noun = if changed == 1 { "cell" } else { "cells" };
+            let refused = scope.refused;
+            self.report(
+                format!("Set {changed} {noun}; {refused} can't be edited"),
+                cx,
+            );
+        }
     }
 
     /// The nearest cell that can be edited before or after this one, row by row as shown.
@@ -308,20 +434,16 @@ impl ResultsView {
             return;
         }
         let cells = self.table.read(cx).selected_cells();
-        let mut editable = Vec::new();
-        let mut refusal = None;
-        for (row, column) in cells {
-            match self.ensure_cell_editable(row, column, cx) {
-                Ok(()) => editable.push((row, column, None)),
-                Err(error) => refusal = Some(error),
-            }
-        }
-        if self.is_visual_mode {
+        if self.mode != Mode::Normal {
             self.leave_visual_mode(cx);
         }
-        self.stage_values(editable, cx);
-        if let Some(error) = refusal {
-            self.report_error(&error.context("can't edit every selected cell"), cx);
-        }
+        let (editable, refusal) = self.editable_cells(cells, cx);
+        let changed = editable.len();
+        let cells = editable
+            .into_iter()
+            .map(|(row, column)| (row, column, Some(None)))
+            .collect();
+        self.stage_cells(cells, cx);
+        self.report_refused(changed, refusal, cx);
     }
 }

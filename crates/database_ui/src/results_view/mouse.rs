@@ -7,8 +7,9 @@ use gpui::{
 use tabular_data_preview::{FitAllColumns, TableView, TableViewEvent};
 use ui::{ContextMenu, IconButton, TintColor, Tooltip, prelude::*};
 use util::ResultExt as _;
+use workspace::searchable::SearchEvent;
 
-use super::{ResultsView, editing::EditStart};
+use super::{ResultsView, editing::EditStart, vim::Mode};
 use crate::{
     CopyCells, CopyResultsAs, CopyRows, DeleteRows, DiscardChanges, DuplicateRow, EditCell,
     EditCellInWindow, ExportResults, FollowForeignKey, NewRow, RedoChange, RefreshResults,
@@ -48,7 +49,7 @@ impl ResultsView {
                     .selected_cells()
                     .contains(&(row, column))
                 {
-                    if self.is_visual_mode {
+                    if self.mode != Mode::Normal {
                         self.leave_visual_mode(cx);
                     }
                     self.table
@@ -64,13 +65,14 @@ impl ResultsView {
             }
             TableViewEvent::RowNumberClicked { row, shift } => {
                 self.finish_cell_input(window, cx);
-                if self.is_visual_mode {
+                if self.mode != Mode::Normal {
                     self.leave_visual_mode(cx);
                 }
                 self.table
                     .update(cx, |table, cx| table.select_rows(row, shift, cx));
                 cx.notify();
             }
+            TableViewEvent::RowsReordered => cx.emit(SearchEvent::MatchesInvalidated),
         }
     }
 
