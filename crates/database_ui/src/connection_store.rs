@@ -140,6 +140,7 @@ pub struct ConnectionStore {
     file_error: Option<SharedString>,
     connections: Vec<Connection>,
     clients: HashMap<ConnectionId, (ConnectionConfig, DatabaseClient)>,
+    password_prompt_count: usize,
     _watch_file: Task<()>,
     _project_subscription: Subscription,
 }
@@ -174,6 +175,7 @@ impl ConnectionStore {
             file_error: None,
             connections: Vec::new(),
             clients: HashMap::default(),
+            password_prompt_count: 0,
             _watch_file: watch_file,
             _project_subscription: project_subscription,
         }
@@ -228,6 +230,11 @@ impl ConnectionStore {
 
     pub fn is_connected(&self, id: &ConnectionId) -> bool {
         self.clients.contains_key(id)
+    }
+
+    /// How often a password has been asked for. A prompt takes the place of any other modal.
+    pub fn password_prompt_count(&self) -> usize {
+        self.password_prompt_count
     }
 
     pub fn disconnect(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
@@ -393,6 +400,7 @@ impl ConnectionStore {
                         } else {
                             "Password"
                         };
+                        this.update(cx, |this, _| this.password_prompt_count += 1)?;
                         let mut entered_password = PasswordPrompt::ask(
                             &workspace,
                             format!("{secret_label} for {}", id.name).into(),

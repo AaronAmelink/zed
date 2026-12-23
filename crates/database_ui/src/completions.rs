@@ -77,7 +77,7 @@ fn suggestions(
 ) -> Vec<Suggestion> {
     let column = |table: &TableSchema, name: &String| Suggestion {
         name: name.clone(),
-        detail: Some(table.name.clone()),
+        detail: (!table.name.is_empty()).then(|| table.name.clone()),
         is_keyword: false,
     };
     let table_name = |table: &TableSchema| Suggestion {
@@ -119,7 +119,10 @@ fn suggestions(
         }
     } else {
         for table in tables {
-            suggestions.push(table_name(table));
+            // Columns that are suggested on their own belong to a table without a name.
+            if !table.name.is_empty() {
+                suggestions.push(table_name(table));
+            }
             suggestions.extend(table.columns.iter().map(|name| column(table, name)));
         }
         let mut schemas = HashSet::default();
@@ -238,6 +241,19 @@ mod tests {
             .into_iter()
             .map(|suggestion| suggestion.name)
             .collect()
+    }
+
+    #[test]
+    fn test_columns_of_a_nameless_table_are_suggested_alone() {
+        let tables = [TableSchema {
+            columns: vec!["id".into(), "email".into()],
+            ..TableSchema::default()
+        }];
+        let suggested = suggestions(&tables, "", false)
+            .into_iter()
+            .map(|suggestion| (suggestion.name, suggestion.detail))
+            .collect::<Vec<_>>();
+        assert_eq!(suggested, [("id".into(), None), ("email".into(), None)]);
     }
 
     #[test]

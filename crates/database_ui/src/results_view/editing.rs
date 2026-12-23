@@ -188,9 +188,9 @@ impl ResultsView {
             && self.staged.is_inserted(row)
             && self.columns.get(column).is_some_and(|name| name == "_id");
         if is_new_id {
-            ensure_rows_editable(kind, &self.statement, &self.columns)
+            ensure_rows_editable(kind, self.statement(), &self.columns)
         } else {
-            ensure_editable(kind, &self.statement, &self.columns, column)
+            ensure_editable(kind, self.statement(), &self.columns, column)
         }
     }
 

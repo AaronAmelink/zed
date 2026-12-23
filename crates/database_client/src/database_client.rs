@@ -5,7 +5,9 @@
 mod cell_edit;
 mod column_details;
 mod connection_config;
+mod explain;
 mod export;
+mod filter;
 mod foreign_keys;
 mod mongo;
 mod object_store;
@@ -24,7 +26,10 @@ pub use connection_config::{
     ConnectionColor, ConnectionConfig, ConnectionsFile, DatabaseKind, take_url_password,
     validate_url,
 };
+pub use explain::explain_statement;
 pub use export::ExportFormat;
+pub use filter::{ensure_filterable, filtered_statement};
+pub use object_store::object_url;
 pub use row_changes::{
     AppliedCell, AppliedRow, DuplicableColumns, RowChange, ensure_rows_editable,
 };
@@ -40,6 +45,13 @@ use sql::SqlClient;
 pub const MAX_QUERY_ROWS: usize = 1_000;
 const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SYSTEM_SCHEMAS: &[&str] = &[
+    "information_schema",
+    "mysql",
+    "performance_schema",
+    "pg_catalog",
+    "sys",
+];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueryOutput {
@@ -384,6 +396,35 @@ impl DatabaseClient {
             Backend::Mongo(client) => client.table_schemas().await,
             Backend::ObjectStore(_) => Ok(Vec::new()),
         }
+    }
+
+    /// The path of every table, view and collection, leaving out those of the server itself.
+    pub async fn table_paths(&self) -> Result<Vec<Vec<String>>> {
+        if matches!(self.backend, Backend::ObjectStore(_)) {
+            bail!("S3 connections have no tables");
+        }
+        let mut paths = Vec::new();
+        for node in self.children(&[]).await? {
+            match node.kind {
+                NodeKind::Schema
+                    if SYSTEM_SCHEMAS
+                        .iter()
+                        .any(|system| node.name.eq_ignore_ascii_case(system)) => {}
+                NodeKind::Schema => {
+                    let schema = vec![node.name];
+                    for child in self.children(&schema).await? {
+                        if child.kind != NodeKind::Notice {
+                            paths.push([schema.as_slice(), &[child.name]].concat());
+                        }
+                    }
+                }
+                NodeKind::Table | NodeKind::View | NodeKind::Collection => {
+                    paths.push(vec![node.name]);
+                }
+                _ => {}
+            }
+        }
+        Ok(paths)
     }
 
     pub async fn read_object(&self, path: &[String]) -> Result<ObjectPreview> {

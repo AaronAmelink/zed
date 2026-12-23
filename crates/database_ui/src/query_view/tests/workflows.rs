@@ -1,5 +1,6 @@
 //! Drives the grid with keystrokes against a real SQLite database.
 
+mod commands;
 mod table;
 mod vim;
 

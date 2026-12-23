@@ -107,6 +107,22 @@ struct Settings {
     password: Option<String>,
 }
 
+/// Asks whether the connection called `name` should be removed from databases.json.
+pub(crate) fn confirm_removal(
+    name: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = bool> + use<> {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &format!("Remove the connection {name:?}?"),
+        None,
+        &["Remove", "Cancel"],
+        cx,
+    );
+    async move { answer.await == Ok(0) }
+}
+
 pub struct ConnectionForm {
     store: Entity<ConnectionStore>,
     original: Option<ConnectionId>,
@@ -539,15 +555,9 @@ impl ConnectionForm {
         let Some(original) = &self.original else {
             return;
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Remove the connection {:?}?", original.name),
-            None,
-            &["Remove", "Cancel"],
-            cx,
-        );
+        let is_confirmed = confirm_removal(&original.name, window, cx);
         cx.spawn(async move |this, cx| {
-            if answer.await == Ok(0) {
+            if is_confirmed.await {
                 this.update(cx, |this, cx| this.write(None, None, cx))
                     .log_err();
             }

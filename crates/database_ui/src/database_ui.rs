@@ -2,7 +2,9 @@
 
 mod cell_editor;
 mod change_review;
+mod choice_picker;
 mod clipboard_text;
+mod commands;
 mod completions;
 mod connection_form;
 mod connection_store;
@@ -18,6 +20,7 @@ mod query_view;
 mod results_view;
 mod safeguards;
 mod staged_changes;
+mod value_viewer;
 
 use gpui::{Action, App, EntityId, WeakEntity, actions};
 use schemars::JsonSchema;
@@ -49,8 +52,22 @@ actions!(
         Refresh,
         /// Closes the connection that the selected entry belongs to.
         Disconnect,
-        /// Opens the query editor of the selected connection.
+        /// Opens the first query tab of a connection.
         OpenQuery,
+        /// Opens a new, empty query tab.
+        NewQuery,
+        /// Lists the saved query files of a connection, to open one.
+        OpenSavedQuery,
+        /// Searches the tables, views and collections of a connection, to open one.
+        OpenTable,
+        /// Saves the staged changes to the query results after a review.
+        SaveChanges,
+        /// Adds a condition to the query of the results, so that the server filters the rows.
+        FilterRows,
+        /// Shows how the server would run the statement at the cursor, without running it.
+        ExplainQuery,
+        /// Shows the full value of the focused cell.
+        ViewCell,
         /// Runs the selected text, or the statement at the cursor.
         RunQuery,
         /// Stops the running query.
@@ -163,22 +180,8 @@ pub struct CopyRowsTo {
 
 pub fn init(cx: &mut App) {
     credentials::move_development_credentials(cx);
-    cx.observe_new(|workspace: &mut Workspace, _, _| {
-        workspace.register_action(results_view::submit_search);
-        workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
-            workspace.toggle_panel_focus::<DatabasePanel>(window, cx);
-        });
-        workspace.register_action(|_, _: &EditConnections, window, cx| {
-            connection_store::open_connections_file(window, cx);
-        });
-        workspace.register_action(|workspace, _: &AddConnection, window, cx| {
-            if let Some(panel) = workspace.panel::<DatabasePanel>(cx) {
-                let store = panel.read(cx).store().clone();
-                connection_form::ConnectionForm::open(store, None, workspace, window, cx);
-            }
-        });
-    })
-    .detach();
+    cx.observe_new(|workspace: &mut Workspace, _, _| commands::register(workspace))
+        .detach();
 }
 
 /// Whether a tab is in one of the workspace's panes. A tab that was moved still is.

@@ -145,7 +145,7 @@ fn active_item(pane: &Entity<Pane>, cx: &mut VisualTestContext) -> EntityId {
 }
 
 /// Opens the results of `statement` on a table of two users.
-async fn setup_users<'a>(
+pub(super) async fn setup_users<'a>(
     statement: &str,
     cx: &'a mut TestAppContext,
 ) -> (QueryViewTest<'a>, Entity<ResultsView>) {

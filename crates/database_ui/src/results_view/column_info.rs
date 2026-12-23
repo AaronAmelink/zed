@@ -16,12 +16,12 @@ impl ResultsView {
         self.table
             .update(cx, |table, cx| table.set_header_tooltips(Vec::new(), cx));
         self.has_editable_rows =
-            ensure_rows_editable(self.connection.kind, &self.statement, &self.columns).is_ok();
+            ensure_rows_editable(self.connection.kind, self.statement(), &self.columns).is_ok();
         if !self.has_editable_rows {
             return;
         }
         let client = self.connection.client.clone();
-        let statement = self.statement.clone();
+        let statement = self.statement().to_string();
         let columns = self.columns.clone();
         // Sessions of their own can't disturb a transaction that is open in the shared one.
         let catalog = Tokio::spawn(cx, async move {

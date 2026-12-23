@@ -2,6 +2,7 @@ mod cell_input;
 mod column_info;
 mod editing;
 mod exporting;
+mod filtering;
 mod follow_reference;
 mod load_more;
 mod mouse;
@@ -9,6 +10,7 @@ mod paste;
 mod saving;
 mod search;
 mod staging;
+mod value;
 pub(crate) mod vim;
 
 pub(crate) use self::search::submit_search;
@@ -20,9 +22,10 @@ use database_client::{
     ColumnDetails, DatabaseClient, DatabaseKind, DocumentId, DuplicableColumns, MAX_QUERY_ROWS,
     QueryOutput, QuerySession,
 };
+use editor::Editor;
 use fs::Fs;
 use gpui::{
-    App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext, Render,
+    App, Context, Div, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext, Render,
     SharedString, Subscription, Task, WeakEntity, Window,
 };
 use gpui_tokio::Tokio;
@@ -40,7 +43,7 @@ use workspace::{
 };
 
 use crate::{
-    CancelQuery,
+    CancelQuery, SaveChanges,
     connection_store::ConnectionId,
     error_message, is_open,
     query_view::QueryView,
@@ -102,6 +105,9 @@ pub struct ResultsView {
     pub(crate) table: Entity<TableView>,
     /// The statement that returned these results, which the editor may no longer contain.
     statement: String,
+    /// The condition that the server filters the rows by, if any.
+    filter: Option<filtering::RowFilter>,
+    pub(crate) filter_input: Option<Entity<Editor>>,
     pub(crate) columns: Vec<String>,
     /// The rows as the database holds them. `table` shows them with the staged changes.
     pub(crate) rows: Vec<Vec<Option<SharedString>>>,
@@ -190,6 +196,8 @@ impl ResultsView {
             connection,
             table,
             statement,
+            filter: None,
+            filter_input: None,
             columns: output.columns,
             staged: StagedChanges::new(rows.len()),
             rows,
@@ -224,6 +232,22 @@ impl ResultsView {
     /// The query editor that these results came from.
     pub(crate) fn query_view_id(&self) -> EntityId {
         self.query_view.entity_id()
+    }
+
+    pub(crate) fn connection_id(&self) -> &ConnectionId {
+        &self.connection.id
+    }
+
+    /// The statement that returns the rows as they are filtered now.
+    fn statement(&self) -> &str {
+        self.filter
+            .as_ref()
+            .map_or(&self.statement, |filter| &filter.statement)
+    }
+
+    fn save_changes(&mut self, _: &SaveChanges, window: &mut Window, cx: &mut Context<Self>) {
+        // Only panes wait for the outcome, which the status bar shows as well.
+        drop(self.begin_save(window, cx));
     }
 
     fn report(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -350,6 +374,53 @@ impl ResultsView {
             Tokio::spawn_result(cx, async move { client.cancel(&session).await })
                 .detach_and_log_err(cx);
         }
+    }
+
+    pub(crate) fn register_actions(element: Div, view: &Entity<Self>, window: &mut Window) -> Div {
+        element
+            .on_action(window.listener_for(view, Self::cancel_query))
+            .on_action(window.listener_for(view, Self::toggle_visual_mode))
+            .on_action(window.listener_for(view, Self::toggle_visual_line_mode))
+            .on_action(window.listener_for(view, Self::swap_selection_corner))
+            .on_action(window.listener_for(view, Self::push_count))
+            .on_action(window.listener_for(view, Self::clear_count))
+            .on_action(window.listener_for(view, Self::next_cell))
+            .on_action(window.listener_for(view, Self::previous_cell))
+            .on_action(window.listener_for(view, Self::edit_first_cell))
+            .on_action(window.listener_for(view, Self::edit_last_cell))
+            .on_action(window.listener_for(view, Self::replace_row))
+            .on_action(window.listener_for(view, Self::clear_cells))
+            .on_action(window.listener_for(view, Self::open_row))
+            .on_action(window.listener_for(view, Self::increment_cell))
+            .on_action(window.listener_for(view, Self::decrement_cell))
+            .on_action(window.listener_for(view, Self::repeat_last_change))
+            .on_action(window.listener_for(view, Self::copy_rows_to))
+            .on_action(window.listener_for(view, Self::delete_rows_to))
+            .on_action(window.listener_for(view, Self::paste))
+            .on_action(window.listener_for(view, Self::search_for_cell))
+            .on_action(window.listener_for(view, Self::copy_cells))
+            .on_action(window.listener_for(view, Self::copy_rows))
+            .on_action(window.listener_for(view, Self::edit_cell))
+            .on_action(window.listener_for(view, Self::edit_cell_at_start))
+            .on_action(window.listener_for(view, Self::edit_cell_at_end))
+            .on_action(window.listener_for(view, Self::replace_cell))
+            .on_action(window.listener_for(view, Self::edit_cell_in_window))
+            .on_action(window.listener_for(view, Self::set_null))
+            .on_action(window.listener_for(view, Self::refresh_results))
+            .on_action(window.listener_for(view, Self::show_query))
+            .on_action(window.listener_for(view, Self::new_row))
+            .on_action(window.listener_for(view, Self::duplicate_row))
+            .on_action(window.listener_for(view, Self::delete_rows))
+            .on_action(window.listener_for(view, Self::undo_change))
+            .on_action(window.listener_for(view, Self::redo_change))
+            .on_action(window.listener_for(view, Self::discard_changes))
+            .on_action(window.listener_for(view, Self::follow_foreign_key))
+            .on_action(window.listener_for(view, Self::load_more))
+            .on_action(window.listener_for(view, Self::export_results))
+            .on_action(window.listener_for(view, Self::copy_results_as))
+            .on_action(window.listener_for(view, Self::save_changes))
+            .on_action(window.listener_for(view, Self::filter_rows))
+            .on_action(window.listener_for(view, Self::view_cell))
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -545,7 +616,7 @@ fn table_contents(columns: &[String], rows: &[Vec<Option<SharedString>>]) -> Tab
 }
 
 impl Render for ResultsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut key_context = KeyContext::default();
         key_context.add("DatabaseResults");
         key_context.set(
@@ -563,55 +634,16 @@ impl Render for ResultsView {
             key_context.add("running");
         }
 
-        v_flex()
+        Self::register_actions(v_flex(), &cx.entity(), window)
             .key_context(key_context)
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .on_action(cx.listener(Self::cancel_query))
-            .on_action(cx.listener(Self::toggle_visual_mode))
-            .on_action(cx.listener(Self::toggle_visual_line_mode))
-            .on_action(cx.listener(Self::swap_selection_corner))
-            .on_action(cx.listener(Self::push_count))
-            .on_action(cx.listener(Self::clear_count))
             .capture_action(cx.listener(Self::move_by_count))
             .capture_action(cx.listener(Self::extend_by_count))
-            .on_action(cx.listener(Self::next_cell))
-            .on_action(cx.listener(Self::previous_cell))
-            .on_action(cx.listener(Self::edit_first_cell))
-            .on_action(cx.listener(Self::edit_last_cell))
-            .on_action(cx.listener(Self::replace_row))
-            .on_action(cx.listener(Self::clear_cells))
-            .on_action(cx.listener(Self::open_row))
-            .on_action(cx.listener(Self::increment_cell))
-            .on_action(cx.listener(Self::decrement_cell))
-            .on_action(cx.listener(Self::repeat_last_change))
-            .on_action(cx.listener(Self::copy_rows_to))
-            .on_action(cx.listener(Self::delete_rows_to))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::search_for_cell))
-            .on_action(cx.listener(Self::copy_cells))
-            .on_action(cx.listener(Self::copy_rows))
-            .on_action(cx.listener(Self::edit_cell))
-            .on_action(cx.listener(Self::edit_cell_at_start))
-            .on_action(cx.listener(Self::edit_cell_at_end))
-            .on_action(cx.listener(Self::replace_cell))
-            .on_action(cx.listener(Self::edit_cell_in_window))
-            .on_action(cx.listener(Self::set_null))
-            .on_action(cx.listener(Self::refresh_results))
-            .on_action(cx.listener(Self::show_query))
-            .on_action(cx.listener(Self::new_row))
-            .on_action(cx.listener(Self::duplicate_row))
-            .on_action(cx.listener(Self::delete_rows))
-            .on_action(cx.listener(Self::undo_change))
-            .on_action(cx.listener(Self::redo_change))
-            .on_action(cx.listener(Self::discard_changes))
             .on_action(cx.listener(Self::save_action))
-            .on_action(cx.listener(Self::follow_foreign_key))
-            .on_action(cx.listener(Self::load_more))
-            .on_action(cx.listener(Self::export_results))
-            .on_action(cx.listener(Self::copy_results_as))
             .child(self.render_toolbar(cx))
+            .children(self.render_filter_bar(cx))
             .child(div().flex_1().min_h_0().child(self.table.clone()))
             .when(self.can_add_rows(cx), |this| {
                 this.child(self.render_new_row_line(cx))

@@ -1366,6 +1366,8 @@
       "shift-e": "database::EditConnections",
       "r": "database::Refresh",
       "x": "database::Disconnect",
+      "n": "database::NewQuery",
+      "/": "database::OpenTable",
       "0": ["vim::Number", 0],
       "1": ["vim::Number", 1],
       "2": ["vim::Number", 2],
@@ -1441,6 +1443,9 @@
       ": w enter": "workspace::Save",
       "g i": "database::EditCellInWindow",
       "g q": "database::ShowQuery",
+      "g n": "database::NewQuery",
+      "f": "database::FilterRows",
+      "shift-k": "database::ViewCell",
       "shift-r": "database::RefreshResults",
       ">": "tabular_data::WidenColumn",
       "<": "tabular_data::NarrowColumn",
@@ -1636,6 +1641,13 @@
     "bindings": {
       "escape": "menu::Confirm",
       "ctrl-c": "menu::Cancel",
+    },
+  },
+  {
+    "context": "DatabaseValueViewer > Editor && VimControl && vim_mode == normal && !menu",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "q": "menu::Cancel",
     },
   },
 ]

@@ -1869,4 +1869,16 @@
       "ctrl-shift-delete": "database::SaveNull",
     },
   },
+  {
+    "context": "DatabasePanel || DatabaseQuery || DatabaseResults",
+    "bindings": {
+      "ctrl-alt-n": "database::NewQuery",
+    },
+  },
+  {
+    "context": "DatabaseValueViewer > Editor",
+    "bindings": {
+      "q": "menu::Cancel",
+    },
+  },
 ]

@@ -136,7 +136,7 @@ impl ResultsView {
         let session = self.connection.session.session.clone();
         self.claim_session(session.clone(), "Exporting…", cx)?;
         let client = self.connection.client.clone();
-        let statement = self.statement.clone();
+        let statement = self.statement().to_string();
         let columns = self.columns.clone();
         let text = Tokio::spawn_result(cx, async move {
             client

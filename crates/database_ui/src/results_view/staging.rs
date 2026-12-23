@@ -60,7 +60,7 @@ impl ResultsView {
             return false;
         }
         let editable = self.ensure_writable(cx).and_then(|()| {
-            ensure_rows_editable(self.connection.kind, &self.statement, &self.columns)
+            ensure_rows_editable(self.connection.kind, self.statement(), &self.columns)
         });
         match editable {
             Ok(()) => true,
@@ -116,7 +116,7 @@ impl ResultsView {
             return;
         }
         let client = self.connection.client.clone();
-        let statement = self.statement.clone();
+        let statement = self.statement().to_string();
         let columns = self.columns.clone();
         let duplicable = Tokio::spawn_result(cx, async move {
             client

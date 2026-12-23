@@ -12,8 +12,8 @@ use workspace::searchable::SearchEvent;
 use super::{ResultsView, editing::EditStart, vim::Mode};
 use crate::{
     CopyCells, CopyResultsAs, CopyRows, DeleteRows, DiscardChanges, DuplicateRow, EditCell,
-    EditCellInWindow, ExportResults, FollowForeignKey, NewRow, RedoChange, RefreshResults,
-    SaveNull, ShowQuery, UndoChange, results_view::cell_input::Caret,
+    EditCellInWindow, ExportResults, FilterRows, FollowForeignKey, NewQuery, NewRow, RedoChange,
+    RefreshResults, SaveNull, ShowQuery, UndoChange, ViewCell, results_view::cell_input::Caret,
 };
 
 const READ_ONLY_REASON: &str = "This connection is read-only";
@@ -123,6 +123,7 @@ impl ResultsView {
                 .context(focus_handle)
                 .action("Edit", Box::new(EditCell))
                 .action("Edit in Window", Box::new(EditCellInWindow))
+                .action("View Value", Box::new(ViewCell))
                 .action("Set to NULL", Box::new(SaveNull))
                 .separator()
                 .action("Copy", Box::new(CopyCells))
@@ -293,6 +294,14 @@ impl ResultsView {
                 None,
                 cx,
             ))
+            .child(self.toolbar_button(
+                "filter",
+                IconName::Filter,
+                "Filter",
+                Box::new(FilterRows),
+                None,
+                cx,
+            ))
             .child(rows_separator)
             .child(self.toolbar_button(
                 "new-row",
@@ -370,6 +379,14 @@ impl ResultsView {
                     ))
             })
             .child(div().flex_1())
+            .child(self.toolbar_button(
+                "new-query",
+                IconName::SquarePlus,
+                "New Query",
+                Box::new(NewQuery),
+                None,
+                cx,
+            ))
             .child(self.toolbar_button(
                 "show-query",
                 IconName::Code,

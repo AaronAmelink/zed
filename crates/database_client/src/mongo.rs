@@ -453,6 +453,33 @@ pub(crate) fn can_rerun(text: &str) -> bool {
         })
 }
 
+pub(crate) fn ensure_filterable(text: &str) -> Result<()> {
+    ensure!(
+        can_rerun(text) && MongoCommand::parse(text)?.name == "find",
+        "only the result of a find command can be filtered on the server"
+    );
+    Ok(())
+}
+
+/// Combines the filter of a `find` command with `condition`, which must be a filter document.
+pub(crate) fn filtered_command(text: &str, condition: &str) -> Result<String> {
+    ensure_filterable(text)?;
+    let condition: serde_json::Value =
+        serde_json_lenient::from_str(condition).context("the filter is not valid JSON")?;
+    ensure!(
+        condition.is_object(),
+        "the filter must be a document, such as {{ \"name\": \"Ada\" }}"
+    );
+    let mut command: serde_json::Map<String, serde_json::Value> =
+        serde_json_lenient::from_str(text).context("the command is not valid JSON")?;
+    let filter = match command.get("filter") {
+        Some(existing) => serde_json::json!({ "$and": [existing, condition] }),
+        None => condition,
+    };
+    command.insert("filter".to_string(), filter);
+    serde_json::to_string(&command).context("encoding the filtered command")
+}
+
 pub(crate) fn is_write(text: &str) -> bool {
     let split = statements::mongo_commands(text);
     split.error.is_some()

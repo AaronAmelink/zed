@@ -36,7 +36,7 @@ impl ResultsView {
             return;
         }
         let client = self.connection.client.clone();
-        let statement = self.statement.clone();
+        let statement = self.statement().to_string();
         let columns = self.columns.clone();
         let values = self.current_row(row);
         let query = Tokio::spawn_result(cx, async move {

@@ -1962,4 +1962,18 @@
       "cmd-shift-delete": "database::SaveNull",
     },
   },
+  {
+    "context": "DatabasePanel || DatabaseQuery || DatabaseResults",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-alt-n": "database::NewQuery",
+    },
+  },
+  {
+    "context": "DatabaseValueViewer > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "q": "menu::Cancel",
+    },
+  },
 ]

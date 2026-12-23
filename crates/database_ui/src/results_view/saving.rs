@@ -89,7 +89,7 @@ impl ResultsView {
             let session = this.connection.session.session.clone();
             this.claim_session(session.clone(), "Preparing the changes…", cx)?;
             let client = this.connection.client.clone();
-            let statement = this.statement.clone();
+            let statement = this.statement().to_string();
             let columns = this.columns.clone();
             let statements = Tokio::spawn_result(cx, {
                 let changes = changes.clone();
@@ -122,7 +122,7 @@ impl ResultsView {
             let session = this.connection.session.session.clone();
             this.claim_session(session.clone(), "Saving…", cx)?;
             let client = this.connection.client.clone();
-            let statement = this.statement.clone();
+            let statement = this.statement().to_string();
             let columns = this.columns.clone();
             anyhow::Ok(Tokio::spawn_result(cx, {
                 let changes = changes.clone();

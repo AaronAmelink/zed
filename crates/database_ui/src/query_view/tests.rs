@@ -1,14 +1,16 @@
 mod workflows;
 
-use super::*;
+use super::{query_file::file_name_for, *};
 use crate::{
     CopyRows, ToggleVisualMode,
     cell_editor::CellEditor,
     database_panel::DatabasePanel,
     results_view::{ResultsStatus, vim::Mode},
 };
+use fs::Fs as _;
 use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
 use project::FakeFs;
+use std::{ffi::OsStr, path::PathBuf, sync::Arc};
 use tempfile::TempDir;
 use workspace::{AppState, MultiWorkspace};
 
@@ -72,10 +74,20 @@ async fn setup_connection<'a>(
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let workspace =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let panel_workspace = workspace.downgrade();
+    let panel = cx
+        .update(|window, cx| {
+            let window_cx = window.to_async(cx);
+            cx.spawn(async move |_| DatabasePanel::load(panel_workspace, window_cx).await)
+        })
+        .await
+        .unwrap();
     let view = workspace.update_in(cx, |workspace, window, cx| {
-        let store = cx.new(|cx| ConnectionStore::new(project, cx));
+        crate::commands::register(workspace);
+        let store = panel.read(cx).store().clone();
+        workspace.add_panel(panel.clone(), window, cx);
         let connection = connection_id(None, "local");
-        let file = QueryFile::new(fs.clone(), &connection, DatabaseKind::Sqlite);
+        let file = QueryFile::new(fs.clone(), &connection, DatabaseKind::Sqlite, 1);
         let buffer = cx.new(|cx| Buffer::local(text, cx));
         let weak_workspace = workspace.weak_handle();
         let view = cx.new(|cx| {
@@ -83,6 +95,7 @@ async fn setup_connection<'a>(
                 store,
                 weak_workspace,
                 connection,
+                1,
                 DatabaseKind::Sqlite,
                 false,
                 file,

@@ -42,6 +42,15 @@ impl BucketRoot {
     }
 }
 
+/// The `s3://` address of the bucket, folder or object at `path` in the tree of the connection
+/// whose url is `connection_url`.
+pub fn object_url(connection_url: &str, path: &[String]) -> Option<String> {
+    let (bucket, segments) = path.split_first()?;
+    let prefix = BucketRoot::parse(connection_url).map_or_else(String::new, |root| root.prefix);
+    let prefix = if segments.is_empty() { "" } else { &prefix };
+    Some(format!("s3://{bucket}/{prefix}{}", segments.concat()))
+}
+
 /// An error that the server answered with.
 #[derive(Debug)]
 struct ServiceError {
@@ -268,6 +277,25 @@ fn format_size(bytes: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_object_url() {
+        let path = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        for (url, names, expected) in [
+            ("s3://", &["logs"][..], "s3://logs/"),
+            ("s3://", &["logs", "2026/", "a.txt"], "s3://logs/2026/a.txt"),
+            ("s3://logs/app/", &["logs"], "s3://logs/"),
+            ("s3://logs/app", &["logs", "a.txt"], "s3://logs/app/a.txt"),
+        ] {
+            assert_eq!(object_url(url, &path(names)).as_deref(), Some(expected));
+        }
+        assert_eq!(object_url("s3://", &[]), None);
+    }
 
     #[test]
     fn test_parse_bucket_root() {

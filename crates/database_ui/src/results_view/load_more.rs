@@ -8,14 +8,25 @@ use gpui_tokio::Tokio;
 use util::ResultExt as _;
 use workspace::searchable::SearchEvent;
 
-use super::{ResultsStatus, ResultsView, shared_rows, summary, table_contents, table_rows};
+use super::{
+    ResultsStatus, ResultsView, filtering::RowFilter, shared_rows, summary, table_contents,
+    table_rows,
+};
 use crate::{LoadMoreRows, RefreshResults, query_history, staged_changes::StagedChanges};
+
+/// How to run the statement of the results again.
+pub(super) struct Reload {
+    pub(super) row_limit: usize,
+    pub(super) filter: Option<RowFilter>,
+    /// What the status bar says meanwhile.
+    pub(super) activity: &'static str,
+}
 
 impl ResultsView {
     fn load_more_obstacle(&self) -> Option<&'static str> {
         if !self.truncated {
             Some("All rows of this result are loaded")
-        } else if !can_rerun(self.connection.kind, &self.statement) {
+        } else if !can_rerun(self.connection.kind, self.statement()) {
             Some("Only a single statement that just reads can be run again for more rows")
         } else if self.is_size_limited {
             Some("The result reached the size limit, so no more rows can be loaded")
@@ -44,8 +55,12 @@ impl ResultsView {
             self.report(obstacle, cx);
             return;
         }
-        let row_limit = self.row_limit + MAX_QUERY_ROWS;
-        self.reload(row_limit, "Loading more rows…", window, cx);
+        let reload = Reload {
+            row_limit: self.row_limit + MAX_QUERY_ROWS,
+            filter: self.filter.clone(),
+            activity: "Loading more rows…",
+        };
+        self.reload(reload, window, cx);
     }
 
     /// Runs the statement again and shows its rows in place of the current ones.
@@ -59,24 +74,41 @@ impl ResultsView {
         if self.is_occupied(cx) {
             return;
         }
-        if !can_rerun(self.connection.kind, &self.statement) {
+        if !can_rerun(self.connection.kind, self.statement()) {
             self.report(
                 "Only a single statement that just reads can be run again",
                 cx,
             );
             return;
         }
+        let reload = Reload {
+            row_limit: self.row_limit,
+            filter: self.filter.clone(),
+            activity: "Refreshing…",
+        };
+        self.reload_after_discarding(reload, "Refreshing", "Refresh", window, cx);
+    }
+
+    /// Reloads, asking first if that would discard staged changes.
+    pub(super) fn reload_after_discarding(
+        &mut self,
+        reload: Reload,
+        action: &'static str,
+        button: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.staged.is_empty() {
-            self.reload(self.row_limit, "Refreshing…", window, cx);
+            self.reload(reload, window, cx);
             return;
         }
         let count = self.staged.change_count();
         let noun = if count == 1 { "change" } else { "changes" };
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("Refreshing discards {count} unsaved {noun}"),
+            &format!("{action} discards {count} unsaved {noun}"),
             None,
-            &["Cancel", "Refresh"],
+            &["Cancel", button],
             cx,
         );
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -84,7 +116,7 @@ impl ResultsView {
             this.update_in(cx, |this, window, cx| {
                 this.task = None;
                 if is_confirmed {
-                    this.reload(this.row_limit, "Refreshing…", window, cx);
+                    this.reload(reload, window, cx);
                 }
             })
             .log_err();
@@ -92,13 +124,12 @@ impl ResultsView {
     }
 
     /// Staged changes are thrown away once the new rows have arrived.
-    fn reload(
-        &mut self,
-        row_limit: usize,
-        activity: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn reload(&mut self, reload: Reload, window: &mut Window, cx: &mut Context<Self>) {
+        let Reload {
+            row_limit,
+            filter,
+            activity,
+        } = reload;
         let session = if self.needs_own_session {
             Arc::new(QuerySession::default())
         } else {
@@ -109,7 +140,11 @@ impl ResultsView {
             return;
         }
         let client = self.connection.client.clone();
-        let statement = self.statement.clone();
+        let statement = filter
+            .as_ref()
+            .map_or(&self.statement, |filter| &filter.statement)
+            .clone();
+        let history_statement = statement.clone();
         let started_at = Instant::now();
         let output = Tokio::spawn_result(cx, async move {
             client.run_with_limit(&session, &statement, row_limit).await
@@ -122,6 +157,7 @@ impl ResultsView {
                 let elapsed = started_at.elapsed();
                 let outcome = match output {
                     Ok(output) => {
+                        this.filter = filter;
                         this.show_reloaded(output, row_limit, elapsed, cx);
                         this.summary.to_string()
                     }
@@ -132,7 +168,7 @@ impl ResultsView {
                 };
                 query_history::record(
                     this.connection.id.clone(),
-                    this.statement.clone(),
+                    history_statement,
                     elapsed,
                     outcome,
                     cx,

@@ -1,30 +1,29 @@
+mod query_file;
+
 use std::{
     any::TypeId,
     cell::RefCell,
-    ffi::OsStr,
-    path::{Component, PathBuf},
+    collections::BTreeSet,
     rc::Rc,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
 use database_client::{
     DatabaseClient, DatabaseKind, MAX_QUERY_ROWS, QueryOutput, SqlDialect, TableSchema,
-    statement_at,
+    explain_statement, statement_at,
 };
 use editor::{Editor, EditorEvent, SelectionEffects};
-use fs::Fs;
 use gpui::{
-    AnyEntity, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext,
-    PromptLevel, Render, SharedString, Subscription, Task, WeakEntity, Window,
+    Action as _, AnyEntity, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    KeyContext, PromptLevel, Render, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use gpui_tokio::Tokio;
-use language::{Buffer, Rope};
+use language::Buffer;
 use multi_buffer::MultiBufferOffset;
 use project::Project;
 use settings::Settings as _;
-use ui::{SpinnerLabel, prelude::*};
+use ui::{SpinnerLabel, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Pane, SplitDirection, Workspace,
@@ -33,7 +32,7 @@ use workspace::{
 };
 
 use crate::{
-    CancelQuery, OpenQueryHistory, RunQuery,
+    CancelQuery, ExplainQuery, NewQuery, OpenQueryHistory, RunQuery,
     completions::SchemaCompletionProvider,
     connection_store::{ConnectionId, ConnectionStore},
     database_settings::{DatabaseSettings, ResultsLocation},
@@ -46,6 +45,28 @@ use crate::{
     },
     safeguards::{Safeguards, color_stripe, confirmation_reason, tab_icon},
 };
+
+use self::query_file::QueryFile;
+pub(crate) use self::query_file::SavedQuery;
+
+/// Which of the query tabs of a connection to open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryTab {
+    /// The one with this number.
+    Numbered(u32),
+    /// The one that was active last, or else the first one.
+    Recent,
+    /// An empty one with the lowest free number.
+    New,
+}
+
+/// What a statement is run for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Run,
+    /// To show how the server would run it, which changes nothing.
+    Explain,
+}
 
 enum Status {
     Idle,
@@ -60,6 +81,8 @@ pub struct QueryView {
     store: Entity<ConnectionStore>,
     workspace: WeakEntity<Workspace>,
     connection: ConnectionId,
+    /// Tells the query tabs of one connection apart, starting at 1.
+    number: u32,
     kind: DatabaseKind,
     read_only: bool,
     file: QueryFile,
@@ -72,6 +95,8 @@ pub struct QueryView {
     /// The tab that the running statement was started from, if it wasn't this one.
     run_origin: Option<EntityId>,
     results_tabs_opened: usize,
+    /// What the running statement was started for.
+    purpose: Purpose,
     client: Option<DatabaseClient>,
     /// The statement that the server is running, and since when.
     running_statement: Option<(String, Instant)>,
@@ -82,95 +107,24 @@ pub struct QueryView {
     _subscriptions: [Subscription; 3],
 }
 
-/// Where the text of a query editor is kept.
-///
-/// This is always on the local machine, unlike the files of a remote project.
-#[derive(Clone)]
-struct QueryFile {
-    fs: Arc<dyn Fs>,
-    path: PathBuf,
-}
-
-impl QueryFile {
-    fn new(fs: Arc<dyn Fs>, connection: &ConnectionId, kind: DatabaseKind) -> Self {
-        let mut path = paths::data_dir().join("database_queries");
-        match &connection.project {
-            Some(project) => {
-                path.push("projects");
-                path.extend(
-                    project
-                        .components()
-                        .filter_map(|component| match component {
-                            Component::Normal(name) => Some(file_name_for(name)),
-                            Component::Prefix(prefix) => Some(file_name_for(prefix.as_os_str())),
-                            Component::RootDir | Component::CurDir | Component::ParentDir => None,
-                        }),
-                );
-            }
-            None => path.push("global"),
-        }
-        let extension = if kind == DatabaseKind::Mongo {
-            "jsonc"
-        } else {
-            "sql"
-        };
-        path.push(format!(
-            "{}.{extension}",
-            file_name_for(OsStr::new(connection.name.as_ref()))
-        ));
-        Self { fs, path }
-    }
-
-    async fn load(&self) -> Result<String> {
-        if self.fs.is_file(&self.path).await {
-            self.fs.load(&self.path).await
-        } else {
-            Ok(String::new())
-        }
-    }
-
-    async fn save(&self, text: &Rope, line_ending: language::LineEnding) -> Result<()> {
-        let directory = self.path.parent().context("query file has no directory")?;
-        self.fs.create_dir(directory).await?;
-        self.fs.save(&self.path, text, line_ending).await
-    }
-}
-
-/// Escapes characters that some file systems reject, without letting two names collide.
-fn file_name_for(name: &OsStr) -> String {
-    name.to_string_lossy()
-        .chars()
-        .map(|character| {
-            if character.is_alphanumeric() || character == '-' || character == '_' {
-                character.to_string()
-            } else {
-                format!("%{:x}", character as u32)
-            }
-        })
-        .collect()
-}
-
 impl QueryView {
-    /// Opens the query editor of a connection, or activates it if it's already open.
-    ///
-    /// If `statement` is given, it's added to the editor unless already there, and run.
-    pub fn open(
+    /// Opens a query editor of a connection, or activates it if it's already open.
+    pub(crate) fn open(
         store: Entity<ConnectionStore>,
         connection: ConnectionId,
-        statement: Option<String>,
+        tab: QueryTab,
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
-    ) -> Task<Result<()>> {
-        let existing_view = workspace
-            .items_of_type::<Self>(cx)
-            .find(|view| view.read(cx).connection == connection);
+    ) -> Task<Result<Entity<Self>>> {
+        let existing_view = match tab {
+            QueryTab::Numbered(number) => Self::numbered(workspace, &connection, number, cx),
+            QueryTab::Recent => Self::most_recent(workspace, &connection, cx),
+            QueryTab::New => None,
+        };
         if let Some(view) = existing_view {
             workspace.activate_item(&view, true, true, window, cx);
-            if let Some(statement) = statement {
-                view.update(cx, |view, cx| view.run_statement(&statement, window, cx));
-            }
-            return Task::ready(Ok(()));
+            return Task::ready(Ok(view));
         }
 
         let Some(config) = store
@@ -184,15 +138,17 @@ impl QueryView {
             )));
         };
         let kind = match config.kind() {
+            Ok(DatabaseKind::S3) => {
+                return Task::ready(Err(anyhow::anyhow!("S3 connections can only be browsed")));
+            }
             Ok(kind) => kind,
             Err(error) => return Task::ready(Err(error)),
         };
         let project = workspace.project().read(cx);
-        let file = QueryFile::new(project.fs().clone(), &connection, kind);
+        let fs = project.fs().clone();
         let languages = project.languages().clone();
 
         cx.spawn_in(window, async move |workspace, cx| {
-            let text = file.load().await?;
             let language_name = if kind == DatabaseKind::Mongo {
                 "JSONC"
             } else {
@@ -200,39 +156,151 @@ impl QueryView {
             };
             // SQL highlighting comes from an extension that may not be installed.
             let language = languages.language_for_name(language_name).await.ok();
-            workspace.update_in(cx, |workspace, window, cx| {
-                let buffer = cx.new(|cx| {
-                    let mut buffer = Buffer::local(text, cx);
-                    buffer.set_language_registry(languages);
-                    buffer.set_language(language, cx);
-                    buffer
-                });
-                let weak_workspace = workspace.weak_handle();
-                let view = cx.new(|cx| {
-                    Self::new(
-                        store,
-                        weak_workspace,
-                        connection,
-                        kind,
-                        config.read_only,
-                        file,
-                        buffer,
+            loop {
+                let (file, number, text) = match tab {
+                    QueryTab::Numbered(number) => {
+                        let file = QueryFile::new(fs.clone(), &connection, kind, number);
+                        let text = file.load().await?;
+                        (file, number, text)
+                    }
+                    QueryTab::Recent => {
+                        let file = QueryFile::new(fs.clone(), &connection, kind, 1);
+                        let text = file.load().await?;
+                        (file, 1, text)
+                    }
+                    QueryTab::New => {
+                        let open_numbers = workspace.read_with(cx, |workspace, cx| {
+                            Self::open_numbers(workspace, &connection, cx)
+                        })?;
+                        let (file, number) =
+                            QueryFile::unused(fs.clone(), &connection, kind, &open_numbers).await?;
+                        (file, number, String::new())
+                    }
+                };
+                let view = workspace.update_in(cx, |workspace, window, cx| {
+                    // The number may have been taken while the file was being read.
+                    if let Some(view) = Self::numbered(workspace, &connection, number, cx) {
+                        if tab == QueryTab::New {
+                            return None;
+                        }
+                        workspace.activate_item(&view, true, true, window, cx);
+                        return Some(view);
+                    }
+                    let buffer = cx.new(|cx| {
+                        let mut buffer = Buffer::local(text, cx);
+                        buffer.set_language_registry(languages.clone());
+                        buffer.set_language(language.clone(), cx);
+                        buffer
+                    });
+                    let weak_workspace = workspace.weak_handle();
+                    let view = cx.new(|cx| {
+                        Self::new(
+                            store.clone(),
+                            weak_workspace,
+                            connection.clone(),
+                            number,
+                            kind,
+                            config.read_only,
+                            file,
+                            buffer,
+                            window,
+                            cx,
+                        )
+                    });
+                    workspace.add_item_to_active_pane(
+                        Box::new(view.clone()),
+                        None,
+                        true,
                         window,
                         cx,
-                    )
-                });
-                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
-                if let Some(statement) = statement {
-                    view.update(cx, |view, cx| view.run_statement(&statement, window, cx));
+                    );
+                    Some(view)
+                })?;
+                if let Some(view) = view {
+                    return Ok(view);
                 }
-            })
+            }
         })
+    }
+
+    fn of_connection<'a>(
+        workspace: &'a Workspace,
+        connection: &'a ConnectionId,
+        cx: &'a App,
+    ) -> impl Iterator<Item = Entity<Self>> + 'a {
+        workspace
+            .items_of_type::<Self>(cx)
+            .filter(move |view| view.read(cx).connection == *connection)
+    }
+
+    fn numbered(
+        workspace: &Workspace,
+        connection: &ConnectionId,
+        number: u32,
+        cx: &App,
+    ) -> Option<Entity<Self>> {
+        Self::of_connection(workspace, connection, cx).find(|view| view.read(cx).number == number)
+    }
+
+    fn open_numbers(workspace: &Workspace, connection: &ConnectionId, cx: &App) -> BTreeSet<u32> {
+        Self::of_connection(workspace, connection, cx)
+            .map(|view| view.read(cx).number)
+            .collect()
+    }
+
+    fn most_recent(
+        workspace: &Workspace,
+        connection: &ConnectionId,
+        cx: &App,
+    ) -> Option<Entity<Self>> {
+        Self::of_connection(workspace, connection, cx).max_by_key(|view| {
+            workspace
+                .panes()
+                .iter()
+                .flat_map(|pane| pane.read(cx).activation_history())
+                .filter(|entry| entry.entity_id == view.entity_id())
+                .map(|entry| entry.timestamp)
+                .max()
+        })
+    }
+
+    pub(crate) fn connection_id(&self) -> &ConnectionId {
+        &self.connection
+    }
+
+    pub(crate) fn title(&self) -> SharedString {
+        if self.number == 1 {
+            self.connection.name.clone()
+        } else {
+            format!("{} {}", self.connection.name, self.number).into()
+        }
+    }
+
+    /// The saved query files of a connection.
+    pub(crate) fn saved_queries(
+        workspace: &Workspace,
+        connection: &ConnectionId,
+        kind: DatabaseKind,
+        cx: &App,
+    ) -> Task<Result<Vec<SavedQuery>>> {
+        let fs = workspace.project().read(cx).fs().clone();
+        let file = QueryFile::new(fs, connection, kind, 1);
+        let connection = connection.clone();
+        cx.background_spawn(async move { file.saved_siblings(&connection).await })
+    }
+
+    pub(crate) fn register_actions(element: Div, view: &Entity<Self>, window: &mut Window) -> Div {
+        element
+            .on_action(window.listener_for(view, Self::run_query))
+            .on_action(window.listener_for(view, Self::explain_query))
+            .on_action(window.listener_for(view, Self::cancel_query))
     }
 
     fn new(
         store: Entity<ConnectionStore>,
         workspace: WeakEntity<Workspace>,
         connection: ConnectionId,
+        number: u32,
         kind: DatabaseKind,
         read_only: bool,
         file: QueryFile,
@@ -273,6 +341,7 @@ impl QueryView {
             store,
             workspace,
             connection,
+            number,
             kind,
             read_only,
             file,
@@ -283,6 +352,7 @@ impl QueryView {
             results_pane: None,
             run_origin: None,
             results_tabs_opened: 0,
+            purpose: Purpose::Run,
             client: None,
             running_statement: None,
             query_task: None,
@@ -293,7 +363,12 @@ impl QueryView {
         }
     }
 
-    fn run_statement(&mut self, statement: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_statement(
+        &mut self,
+        statement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editor.update(cx, |editor, cx| {
             let text = editor.text(cx);
             let offset = match text.find(statement) {
@@ -318,20 +393,39 @@ impl QueryView {
     }
 
     fn run_query(&mut self, _: &RunQuery, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(statement) = self.statement_to_run(cx) {
+            self.run(statement, window, cx);
+        }
+    }
+
+    fn explain_query(&mut self, _: &ExplainQuery, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(statement) = self.statement_to_run(cx) else {
+            return;
+        };
+        match explain_statement(self.kind, &statement) {
+            Ok(statement) => {
+                self.start(cx.entity_id(), statement, Purpose::Explain, window, cx);
+            }
+            Err(error) => self.report_unstarted(Status::Failed(error_message(&error).into()), cx),
+        }
+    }
+
+    fn statement_to_run(&mut self, cx: &mut Context<Self>) -> Option<String> {
         match self.statement_at_cursor(cx) {
-            Ok(Some(statement)) => self.run(statement, window, cx),
+            Ok(Some(statement)) => return Some(statement),
             Ok(None) => {
-                if self.query_task.is_none() {
-                    self.status = Status::Finished("No statement at the cursor".into());
-                    cx.notify();
-                }
+                self.report_unstarted(Status::Finished("No statement at the cursor".into()), cx)
             }
-            Err(error) => {
-                if self.query_task.is_none() {
-                    self.status = Status::Failed(error_message(&error).into());
-                    cx.notify();
-                }
-            }
+            Err(error) => self.report_unstarted(Status::Failed(error_message(&error).into()), cx),
+        }
+        None
+    }
+
+    /// Says why nothing was started, unless the status is that of a running statement.
+    fn report_unstarted(&mut self, status: Status, cx: &mut Context<Self>) {
+        if self.query_task.is_none() {
+            self.status = status;
+            cx.notify();
         }
     }
 
@@ -365,6 +459,17 @@ impl QueryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start(origin, statement, Purpose::Run, window, cx);
+    }
+
+    fn start(
+        &mut self,
+        origin: EntityId,
+        statement: String,
+        purpose: Purpose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.query_task.is_some() {
             return;
         }
@@ -376,15 +481,20 @@ impl QueryView {
         };
         self.session_claim = Some(claim);
         self.run_origin = Some(origin);
+        self.purpose = purpose;
         self.status = Status::Running;
         cx.notify();
 
-        let confirmation = confirmation_reason(
-            self.kind,
-            self.read_only,
-            self.safeguards(cx).confirm_writes,
-            &statement,
-        )
+        // Explaining never runs the statement, so there is nothing to confirm.
+        let confirmation = match purpose {
+            Purpose::Run => confirmation_reason(
+                self.kind,
+                self.read_only,
+                self.safeguards(cx).confirm_writes,
+                &statement,
+            ),
+            Purpose::Explain => None,
+        }
         .map(|reason| {
             window.prompt(
                 PromptLevel::Warning,
@@ -470,7 +580,12 @@ impl QueryView {
             })
     }
 
-    fn open_history(&mut self, _: &OpenQueryHistory, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_history(
+        &mut self,
+        _: &OpenQueryHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let entries = match QueryHistoryDb::global(cx).statements(&self.connection) {
             Ok(entries) => entries,
             Err(error) => {
@@ -543,7 +658,9 @@ impl QueryView {
             Ok((output, elapsed)) => {
                 let summary = SharedString::from(summary(&output, elapsed, MAX_QUERY_ROWS));
                 self.status = Status::Finished(summary.clone());
-                if !output.columns.is_empty()
+                if output.columns.is_empty() && self.purpose == Purpose::Explain {
+                    self.status = Status::Finished("The server returned no plan".into());
+                } else if !output.columns.is_empty()
                     && let Err(error) = self.open_results(statement, output, summary, window, cx)
                 {
                     self.status = Status::Failed(error_message(&error).into());
@@ -583,11 +700,13 @@ impl QueryView {
                 .clone()
                 .context("can't show the results: not connected")?,
         };
-        self.results_tabs_opened += 1;
-        let title = format!(
-            "{} results {}",
-            self.connection.name, self.results_tabs_opened
-        );
+        let title = match self.purpose {
+            Purpose::Run => {
+                self.results_tabs_opened += 1;
+                format!("{} results {}", self.title(), self.results_tabs_opened)
+            }
+            Purpose::Explain => format!("{} plan", self.title()),
+        };
         let weak_workspace = self.workspace.clone();
         let query_view = cx.weak_entity();
         let results_view = cx.new(|cx| {
@@ -774,11 +893,28 @@ impl QueryView {
                 h_flex()
                     .gap_2()
                     .child(
+                        IconButton::new("new-query", IconName::SquarePlus)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("New Query"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(NewQuery.boxed_clone(), cx);
+                            }),
+                    )
+                    .child(
                         Label::new(self.kind.label())
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )
                     .child(access_label(self.read_only))
+                    .when(!is_running, |this| {
+                        this.child(
+                            Button::new("explain-query", "Explain")
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.explain_query(&ExplainQuery, window, cx);
+                                })),
+                        )
+                    })
                     .child(if is_running {
                         Button::new("cancel-query", "Cancel")
                             .label_size(LabelSize::Small)
@@ -797,19 +933,17 @@ impl QueryView {
 }
 
 impl Render for QueryView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut key_context = KeyContext::default();
         key_context.add("DatabaseQuery");
         if self.query_task.is_some() {
             key_context.add("running");
         }
-        v_flex()
+        Self::register_actions(v_flex(), &cx.entity(), window)
             .key_context(key_context)
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .on_action(cx.listener(Self::run_query))
-            .on_action(cx.listener(Self::cancel_query))
             .on_action(cx.listener(Self::open_history))
             .child(div().flex_1().min_h_0().child(self.editor.clone()))
             .child(self.render_status_bar(cx))
@@ -851,7 +985,7 @@ impl Item for QueryView {
     }
 
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
-        self.connection.name.clone()
+        self.title()
     }
 
     fn tab_icon(&self, _: &Window, cx: &App) -> Option<Icon> {
@@ -860,8 +994,8 @@ impl Item for QueryView {
 
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
         Some(match &self.connection.project {
-            Some(project) => format!("{} ({})", self.connection.name, project.display()).into(),
-            None => self.connection.name.clone(),
+            Some(project) => format!("{} ({})", self.title(), project.display()).into(),
+            None => self.title(),
         })
     }
 

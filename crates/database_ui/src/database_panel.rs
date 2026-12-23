@@ -1,16 +1,17 @@
+mod context_menu;
+
 use std::{ops::Range, path::Path};
 
 use anyhow::Result;
 use collections::{HashMap, HashSet};
-use database_client::{
-    ConnectionColor, DatabaseKind, ExplorerNode, NodeKind, ObjectPreview, preview_statement,
-};
+use database_client::{ConnectionColor, DatabaseKind, ExplorerNode, NodeKind, ObjectPreview};
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use gpui::{
-    Action, App, AsyncWindowContext, BorrowAppContext as _, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, Pixels, Render, ScrollStrategy, SharedString, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, px, uniform_list,
+    Action, AnyElement, App, AsyncWindowContext, BorrowAppContext as _, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, MouseDownEvent, Pixels, Render, ScrollStrategy,
+    SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, px,
+    uniform_list,
 };
 use gpui_tokio::Tokio;
 use language::Buffer;
@@ -27,10 +28,12 @@ use workspace::{
 
 use crate::{
     AddConnection, CollapseSelectedEntry, Disconnect, EditConnection, EditConnections,
-    ExpandSelectedEntry, OpenQuery, QueryView, Refresh, ToggleFocus,
+    ExpandSelectedEntry, NewQuery, OpenQuery, OpenQueryHistory, OpenSavedQuery, OpenTable, Refresh,
+    ToggleFocus, commands,
     connection_form::ConnectionForm,
     connection_store::{ConnectionId, ConnectionStore, connection_color},
     error_message,
+    query_view::QueryTab,
 };
 
 const DATABASE_PANEL_KEY: &str = "DatabasePanel";
@@ -104,6 +107,7 @@ pub struct DatabasePanel {
     entries: Vec<Entry>,
     selected_index: usize,
     scroll_handle: UniformListScrollHandle,
+    context_menu: Option<context_menu::OpenContextMenu>,
     _store_subscription: Subscription,
 }
 
@@ -141,6 +145,7 @@ impl DatabasePanel {
                 entries: Vec::new(),
                 selected_index: 0,
                 scroll_handle: UniformListScrollHandle::new(),
+                context_menu: None,
                 _store_subscription: store_subscription,
             }
         })
@@ -249,6 +254,46 @@ impl DatabasePanel {
 
     fn selected_entry(&self) -> Option<&Entry> {
         self.entries.get(self.selected_index)
+    }
+
+    pub(crate) fn selected_connection(&self) -> Option<ConnectionId> {
+        self.selected_entry()
+            .map(|entry| entry.location.connection.clone())
+    }
+
+    /// Runs something in the workspace, which may read the panel again, after this update.
+    fn in_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| run(workspace, window, cx))
+                .log_err();
+        });
+    }
+
+    /// Runs a query command for the selected connection, and leaves the command to the
+    /// workspace if that one doesn't take queries.
+    fn for_selected_connection(
+        &mut self,
+        command: fn(ConnectionId, &mut Workspace, &mut Window, &mut Context<Workspace>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connection) = self.selected_connection().filter(|connection| {
+            self.database_kind(connection, cx)
+                .is_some_and(|kind| kind != DatabaseKind::S3)
+        }) else {
+            cx.propagate();
+            return;
+        };
+        self.in_workspace(window, cx, move |workspace, window, cx| {
+            command(connection, workspace, window, cx);
+        });
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -373,13 +418,13 @@ impl DatabasePanel {
                 self.toggle_expanded(entry.location, window, cx);
             }
             EntryKind::Node(NodeKind::Table | NodeKind::View | NodeKind::Collection) => {
-                let Some(statement) = self
-                    .database_kind(&entry.location.connection, cx)
-                    .and_then(|kind| preview_statement(kind, &entry.location.path).log_err())
-                else {
+                let Location { connection, path } = entry.location;
+                let Some(kind) = self.database_kind(&connection, cx) else {
                     return;
                 };
-                self.open_query_view(entry.location.connection, Some(statement), window, cx);
+                self.in_workspace(window, cx, move |workspace, window, cx| {
+                    commands::open_preview(connection, kind, &path, workspace, window, cx);
+                });
             }
             EntryKind::Node(NodeKind::Object) => self.open_object(entry.location, window, cx),
             EntryKind::Node(NodeKind::Column | NodeKind::Notice) | EntryKind::Status { .. } => {}
@@ -387,11 +432,9 @@ impl DatabasePanel {
     }
 
     fn edit_connection(&mut self, _: &EditConnection, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self
-            .selected_entry()
-            .map(|entry| entry.location.connection.clone())
-        {
-            self.open_connection_form(&id, window, cx);
+        match self.selected_connection() {
+            Some(id) => self.open_connection_form(&id, window, cx),
+            None => cx.propagate(),
         }
     }
 
@@ -414,34 +457,6 @@ impl DatabasePanel {
 
     fn database_kind(&self, id: &ConnectionId, cx: &App) -> Option<DatabaseKind> {
         self.store.read(cx).connection(id)?.config.kind().log_err()
-    }
-
-    fn open_query(&mut self, _: &OpenQuery, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection) = self
-            .selected_entry()
-            .map(|entry| entry.location.connection.clone())
-        else {
-            return;
-        };
-        if self.database_kind(&connection, cx) != Some(DatabaseKind::S3) {
-            self.open_query_view(connection, None, window, cx);
-        }
-    }
-
-    fn open_query_view(
-        &mut self,
-        connection: ConnectionId,
-        statement: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let store = self.store.clone();
-        self.workspace
-            .update(cx, |workspace, cx| {
-                QueryView::open(store, connection, statement, workspace, window, cx)
-                    .detach_and_notify_err(cx.weak_entity(), window, cx);
-            })
-            .log_err();
     }
 
     fn open_object(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
@@ -514,10 +529,8 @@ impl DatabasePanel {
     }
 
     fn disconnect(&mut self, _: &Disconnect, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection) = self
-            .selected_entry()
-            .map(|entry| entry.location.connection.clone())
-        else {
+        let Some(connection) = self.selected_connection() else {
+            cx.propagate();
             return;
         };
         self.children
@@ -534,7 +547,7 @@ impl DatabasePanel {
         range: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<ListItem> {
+    ) -> Vec<AnyElement> {
         let is_focused = self.focus_handle.is_focused(window);
         range
             .filter_map(|index| {
@@ -553,61 +566,92 @@ impl DatabasePanel {
                 let is_selected = index == self.selected_index;
                 let label = entry.label.clone();
                 let color = entry.color.map(|color| connection_color(color, cx));
-                let edit_button = (entry.kind == EntryKind::Connection).then(|| {
+                let takes_queries = self
+                    .database_kind(&entry.location.connection, cx)
+                    .is_some_and(|kind| kind != DatabaseKind::S3);
+                let buttons = (entry.kind == EntryKind::Connection).then(|| {
                     let id = entry.location.connection.clone();
-                    IconButton::new(("edit-connection", index), IconName::Pencil)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text("Edit Connection"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_connection_form(&id, window, cx);
-                        }))
-                });
-                Some(
-                    ListItem::new(index)
-                        .indent_level(entry.depth)
-                        .indent_step_size(px(12.))
-                        .toggle(
-                            entry
-                                .is_expandable()
-                                .then(|| self.expanded.contains(&entry.location)),
-                        )
-                        .toggle_state(is_selected)
-                        .focused(is_selected && is_focused)
-                        .on_toggle(cx.listener(move |this, _, window, cx| {
-                            this.select(index, cx);
-                            if let Some(entry) = this.selected_entry().cloned() {
-                                this.toggle_expanded(entry.location, window, cx);
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_handle.focus(window, cx);
-                            this.select(index, cx);
-                            this.confirm(&Confirm, window, cx);
-                        }))
-                        .tooltip(Tooltip::text(label.clone()))
-                        .when_some(edit_button, |this, button| this.end_slot_on_hover(button))
+                    h_flex()
+                        .when(takes_queries, |buttons| {
+                            let id = id.clone();
+                            buttons.child(
+                                IconButton::new(("new-query", index), IconName::SquarePlus)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("New Query"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let id = id.clone();
+                                        this.in_workspace(window, cx, |workspace, window, cx| {
+                                            commands::new_query(id, workspace, window, cx);
+                                        });
+                                    })),
+                            )
+                        })
                         .child(
-                            h_flex()
-                                .gap_1p5()
-                                .min_w_0()
-                                .when_some(entry.icon(), |this, icon| {
-                                    this.child(
-                                        Icon::new(icon).size(IconSize::Small).color(Color::Muted),
-                                    )
-                                })
-                                .when_some(color, |this, color| {
-                                    this.child(Indicator::dot().color(Color::Custom(color)))
-                                })
-                                .child(Label::new(label).color(label_color).single_line())
-                                .when_some(entry.detail.clone(), |this, detail| {
-                                    this.child(
-                                        Label::new(detail)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted)
-                                            .single_line(),
-                                    )
-                                }),
-                        ),
+                            IconButton::new(("edit-connection", index), IconName::Pencil)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text("Edit Connection"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_connection_form(&id, window, cx);
+                                })),
+                        )
+                });
+                let item = ListItem::new(index)
+                    .indent_level(entry.depth)
+                    .indent_step_size(px(12.))
+                    .toggle(
+                        entry
+                            .is_expandable()
+                            .then(|| self.expanded.contains(&entry.location)),
+                    )
+                    .toggle_state(is_selected)
+                    .focused(is_selected && is_focused)
+                    .on_toggle(cx.listener(move |this, _, window, cx| {
+                        this.select(index, cx);
+                        if let Some(entry) = this.selected_entry().cloned() {
+                            this.toggle_expanded(entry.location, window, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_handle.focus(window, cx);
+                        this.select(index, cx);
+                        this.confirm(&Confirm, window, cx);
+                    }))
+                    .tooltip(Tooltip::text(label.clone()))
+                    .when_some(buttons, |this, buttons| this.end_slot_on_hover(buttons))
+                    .on_secondary_mouse_down(cx.listener(
+                        move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.open_context_menu(index, event.position, window, cx);
+                        },
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .min_w_0()
+                            .when_some(entry.icon(), |this, icon| {
+                                this.child(
+                                    Icon::new(icon).size(IconSize::Small).color(Color::Muted),
+                                )
+                            })
+                            .when_some(color, |this, color| {
+                                this.child(Indicator::dot().color(Color::Custom(color)))
+                            })
+                            .child(Label::new(label).color(label_color).single_line())
+                            .when_some(entry.detail.clone(), |this, detail| {
+                                this.child(
+                                    Label::new(detail)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .single_line(),
+                                )
+                            }),
+                    );
+                Some(
+                    div()
+                        .debug_selector(move || format!("database-entry-{index}"))
+                        .child(item)
+                        .into_any_element(),
                 )
             })
             .collect()
@@ -628,7 +672,28 @@ impl Render for DatabasePanel {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::expand_selected_entry))
             .on_action(cx.listener(Self::collapse_selected_entry))
-            .on_action(cx.listener(Self::open_query))
+            .on_action(cx.listener(|this, _: &NewQuery, window, cx| {
+                this.for_selected_connection(commands::new_query, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuery, window, cx| {
+                let open = |connection,
+                            workspace: &mut Workspace,
+                            window: &mut Window,
+                            cx: &mut Context<Workspace>| {
+                    let tab = QueryTab::Numbered(1);
+                    commands::open_query(connection, tab, workspace, window, cx);
+                };
+                this.for_selected_connection(open, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSavedQuery, window, cx| {
+                this.for_selected_connection(commands::open_saved_query, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenTable, window, cx| {
+                this.for_selected_connection(commands::open_table, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenQueryHistory, window, cx| {
+                this.for_selected_connection(commands::open_history, window, cx);
+            }))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::edit_connection))
@@ -640,6 +705,22 @@ impl Render for DatabasePanel {
                     .child(Label::new("Databases").size(LabelSize::Small))
                     .child(
                         h_flex()
+                            .child(
+                                IconButton::new("panel-new-query", IconName::SquarePlus)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("New Query"))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(NewQuery.boxed_clone(), cx);
+                                    }),
+                            )
+                            .child(
+                                IconButton::new("panel-refresh", IconName::ArrowCircle)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Refresh"))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Refresh.boxed_clone(), cx);
+                                    }),
+                            )
                             .child(
                                 IconButton::new("add-connection", IconName::Plus)
                                     .icon_size(IconSize::Small)
@@ -698,6 +779,7 @@ impl Render for DatabasePanel {
                     )
                 }
             })
+            .children(self.render_context_menu())
     }
 }
 

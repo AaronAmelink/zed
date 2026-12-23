@@ -74,7 +74,7 @@ fn single_line(statement: &str) -> String {
     util::truncate_and_trailoff(&line, MAX_PREVIEW_CHARACTERS)
 }
 
-fn age(executed_at: i64, now: i64) -> String {
+pub(crate) fn age(executed_at: i64, now: i64) -> String {
     let seconds = now.saturating_sub(executed_at).max(0);
     match seconds {
         0..60 => "just now".to_string(),
