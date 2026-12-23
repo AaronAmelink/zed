@@ -182,11 +182,12 @@ fn dispatch_hook(
     input: ClaudeHookInput,
     cx: &mut App,
 ) -> Task<BridgeResponse> {
+    terminal_view::claude_session_store::record_hook_event(project_id, &input, cx);
     let Some(phase) = ClaudeHookPhase::from_event_name(&input.hook_event_name) else {
-        return Task::ready(BridgeResponse::success("ignored hook event"));
+        return Task::ready(BridgeResponse::success("recorded hook event"));
     };
     let Some(file_path) = input.file_path() else {
-        return Task::ready(BridgeResponse::success("hook input has no file path"));
+        return Task::ready(BridgeResponse::success("recorded hook event"));
     };
     let Some((window, workspace)) = find_workspace(project_id, input.cwd.as_deref(), cx) else {
         return Task::ready(BridgeResponse::failure(

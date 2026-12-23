@@ -19283,6 +19283,7 @@ dependencies = [
  "anyhow",
  "async-recursion",
  "breadcrumbs",
+ "cli",
  "collections",
  "db",
  "dirs",
@@ -19313,6 +19314,7 @@ dependencies = [
  "theme_settings",
  "ui",
  "util",
+ "which",
  "workspace",
  "zed_actions",
 ]

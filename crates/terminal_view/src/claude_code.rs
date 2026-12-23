@@ -1,7 +1,12 @@
-use crate::{TerminalView, terminal_panel::TerminalPanel};
+use crate::{
+    TerminalView,
+    claude_session_store::host_of,
+    claude_sessions::{ClaudeTerminal, Host, clean_text},
+    terminal_panel::TerminalPanel,
+};
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable, Global, Subscription,
-    Task, WeakEntity, Window,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable,
+    Global, Subscription, Task, WeakEntity, Window,
 };
 use std::{
     path::Path,
@@ -20,6 +25,8 @@ use zed_actions::claude_code::InsertReference;
 
 pub(crate) const CLAUDE_CODE_LABEL: &str = "Claude Code";
 pub(crate) const CLAUDE_CODE_COMMAND: &str = "claude";
+/// Prefix of the task id of a terminal running `claude attach`.
+pub(crate) const ATTACH_TASK_PREFIX: &str = "claude-attach-";
 const WORKING_WINDOW: Duration = Duration::from_millis(1500);
 
 pub(crate) fn init(cx: &mut App) {
@@ -112,12 +119,14 @@ fn task_matches(task: &SpawnInTerminal) -> bool {
 
 /// Claude Code titles its terminal with a braille spinner while it works and
 /// with a star glyph when idle, followed by the name of the session.
-fn has_claude_code_title(title: &str) -> bool {
+pub(crate) fn claude_code_title_name(title: &str) -> Option<&str> {
     let mut characters = title.chars();
-    matches!(
+    let has_glyph = matches!(
         characters.next(),
         Some('\u{2733}' | '\u{2800}'..='\u{28FF}')
-    ) && !characters.as_str().trim().is_empty()
+    );
+    let name = characters.as_str().trim();
+    (has_glyph && !name.is_empty()).then_some(name)
 }
 
 fn detect(terminal: &Terminal) -> Option<Detection> {
@@ -133,7 +142,7 @@ fn detect(terminal: &Terminal) -> Option<Detection> {
     if terminal.foreground_process_command_name().as_deref() == Some(CLAUDE_CODE_COMMAND) {
         return Some(Detection::ForegroundProcess);
     }
-    has_claude_code_title(&terminal.breadcrumb_text).then_some(Detection::TitleGlyph)
+    claude_code_title_name(&terminal.breadcrumb_text).map(|_| Detection::TitleGlyph)
 }
 
 /// Prefers task-spawned terminals over ones that merely run `claude`, then the
@@ -229,7 +238,7 @@ fn insert_reference(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClaudeState {
+pub(crate) enum ClaudeState {
     Working,
     NeedsAttention,
     Idle,
@@ -262,6 +271,8 @@ struct Session {
     needs_attention: bool,
     last_output: Option<Instant>,
     expiry: Task<()>,
+    window: AnyWindowHandle,
+    focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -277,7 +288,7 @@ struct GlobalClaudeCodeMonitor(Entity<ClaudeCodeMonitor>);
 impl Global for GlobalClaudeCodeMonitor {}
 
 impl ClaudeCodeMonitor {
-    fn global(cx: &mut App) -> Entity<Self> {
+    pub(crate) fn global(cx: &mut App) -> Entity<Self> {
         if let Some(global) = cx.try_global::<GlobalClaudeCodeMonitor>() {
             return global.0.clone();
         }
@@ -289,7 +300,7 @@ impl ClaudeCodeMonitor {
         monitor
     }
 
-    fn try_global(cx: &App) -> Option<Entity<Self>> {
+    pub(crate) fn try_global(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<GlobalClaudeCodeMonitor>()
             .map(|global| global.0.clone())
     }
@@ -308,7 +319,8 @@ impl ClaudeCodeMonitor {
         let terminal_subscription = cx.subscribe_in(&terminal, window, {
             let focus_handle = focus_handle.clone();
             move |this, _, event: &TerminalEvent, window, cx| {
-                let focused = focus_handle.is_focused(window);
+                // In a window in the background nobody sees the terminal.
+                let focused = window.is_window_active() && focus_handle.is_focused(window);
                 this.handle_terminal_event(view_id, event, focused, cx);
             }
         });
@@ -316,13 +328,35 @@ impl ClaudeCodeMonitor {
             cx.on_focus(&focus_handle, window, move |this, _, cx| {
                 this.handle_focus(view_id, cx);
             });
+        let activation_subscription = cx.observe_window_activation(window, {
+            let focus_handle = focus_handle.clone();
+            move |this, window, cx| {
+                if window.is_window_active() && focus_handle.is_focused(window) {
+                    this.handle_focus(view_id, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+        });
+        let release_subscription = cx.observe_release(&view, move |this, _, cx| {
+            this.sessions
+                .retain(|session| session.view.entity_id() != view_id);
+            cx.notify();
+        });
         self.sessions.push(Session {
+            window: window.window_handle(),
+            focus_handle: focus_handle.clone(),
             view: view.downgrade(),
             last_focused: 0,
             needs_attention: false,
             last_output: None,
             expiry: Task::ready(()),
-            _subscriptions: vec![terminal_subscription, focus_subscription],
+            _subscriptions: vec![
+                terminal_subscription,
+                focus_subscription,
+                activation_subscription,
+                release_subscription,
+            ],
         });
         cx.notify();
     }
@@ -392,6 +426,72 @@ impl ClaudeCodeMonitor {
             };
             Some(((view, detection), detection, session.last_focused))
         }))
+    }
+
+    pub(crate) fn terminals(&self, cx: &App) -> Vec<ClaudeTerminal> {
+        self.sessions
+            .iter()
+            .filter_map(|session| {
+                let view = session.view.upgrade()?;
+                self.snapshot(&view, cx)
+            })
+            .collect()
+    }
+
+    fn snapshot(&self, view: &Entity<TerminalView>, cx: &App) -> Option<ClaudeTerminal> {
+        let terminal_view = view.read(cx);
+        let terminal = terminal_view.terminal.read(cx);
+        let detection = detect(terminal)?;
+        let project = terminal_view.project.upgrade()?;
+        let project = project.read(cx);
+        let host = host_of(project, cx)?;
+        let task = terminal.task().map(|task| &task.spawned_task);
+        let cwd = task.and_then(|task| task.cwd.clone()).or_else(|| {
+            (host == Host::Local)
+                .then(|| terminal.working_directory())
+                .flatten()
+        });
+        Some(ClaudeTerminal {
+            id: view.entity_id(),
+            host,
+            name: claude_code_title_name(&terminal.breadcrumb_text).and_then(clean_text),
+            title_only: detection == Detection::TitleGlyph,
+            cwd: cwd.map(|cwd| cwd.to_string_lossy().into_owned()),
+            roots: project
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_string_lossy().into_owned())
+                .collect(),
+            attach_id: task
+                .and_then(|task| task.id.0.strip_prefix(ATTACH_TASK_PREFIX))
+                .map(str::to_string),
+            state: self.state_of(view, cx),
+        })
+    }
+
+    pub(crate) fn view_in_window(
+        &self,
+        view_id: EntityId,
+    ) -> Option<(Entity<TerminalView>, AnyWindowHandle)> {
+        let session = self
+            .sessions
+            .iter()
+            .find(|session| session.view.entity_id() == view_id)?;
+        Some((session.view.upgrade()?, session.window))
+    }
+
+    /// The terminal that has the focus in the active window.
+    pub(crate) fn focused_terminal(&self, cx: &mut App) -> Option<EntityId> {
+        self.sessions
+            .iter()
+            .find(|session| {
+                session
+                    .window
+                    .update(cx, |_, window, _| {
+                        window.is_window_active() && session.focus_handle.is_focused(window)
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|session| session.view.entity_id())
     }
 
     fn state_of(&self, view: &Entity<TerminalView>, cx: &App) -> ClaudeState {
@@ -528,12 +628,18 @@ mod tests {
 
     #[test]
     fn test_claude_code_title() {
-        assert!(has_claude_code_title("\u{2733} Fix the tests"));
-        assert!(has_claude_code_title("\u{2802} Fix the tests"));
-        assert!(!has_claude_code_title("\u{2733}"));
-        assert!(!has_claude_code_title("\u{2802}  "));
-        assert!(!has_claude_code_title("Fix the tests \u{2733}"));
-        assert!(!has_claude_code_title(""));
+        assert_eq!(
+            claude_code_title_name("\u{2733} Fix the tests"),
+            Some("Fix the tests")
+        );
+        assert_eq!(
+            claude_code_title_name("\u{2802} Fix the tests"),
+            Some("Fix the tests")
+        );
+        assert_eq!(claude_code_title_name("\u{2733}"), None);
+        assert_eq!(claude_code_title_name("\u{2802}  "), None);
+        assert_eq!(claude_code_title_name("Fix the tests \u{2733}"), None);
+        assert_eq!(claude_code_title_name(""), None);
     }
 
     #[gpui::test]

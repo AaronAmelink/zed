@@ -933,7 +933,14 @@ pub mod claude_code {
             /// Opens a small prompt that sends your text, plus a reference to the
             /// current selection or file, to the running Claude Code terminal
             /// without leaving the editor.
-            QuickPrompt
+            QuickPrompt,
+            /// Opens the list of running Claude Code sessions, or returns from
+            /// it when it is already focused.
+            ToggleBoard,
+            /// Asks Claude Code for its sessions again.
+            RefreshBoard,
+            /// Jumps to the selected Claude Code session.
+            OpenSession
         ]
     );
 

@@ -1,6 +1,11 @@
+mod claude_board;
 pub mod claude_code;
+mod claude_jump;
 mod claude_launch;
+pub mod claude_notifications;
 mod claude_quick_prompt;
+pub mod claude_session_store;
+mod claude_sessions;
 pub mod floating_terminal;
 mod persistence;
 pub mod terminal_element;
@@ -102,6 +107,8 @@ pub fn init(cx: &mut App) {
     terminal_panel::init(cx);
     claude_code::init(cx);
     claude_quick_prompt::init(cx);
+    claude_session_store::init(cx);
+    claude_board::init(cx);
 
     register_serializable_item::<TerminalView>(cx);
 

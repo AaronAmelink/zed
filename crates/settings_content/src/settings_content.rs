@@ -335,6 +335,16 @@ pub enum ReduceMotionMode {
 }
 
 #[with_fallible_options]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct ClaudeCodeSettingsContent {
+    /// Whether to show a desktop notification when a Claude Code session starts
+    /// waiting for you.
+    ///
+    /// Default: true
+    pub notify_when_waiting: Option<bool>,
+}
+
+#[with_fallible_options]
 #[derive(Debug, PartialEq, Default, Clone, Serialize, JsonSchema, MergeFrom)]
 pub struct SettingsContent {
     #[serde(flatten)]
@@ -483,6 +493,9 @@ pub struct SettingsContent {
 
     pub title_bar: Option<TitleBarSettingsContent>,
 
+    /// Configuration of the Claude Code integration.
+    pub claude_code: Option<ClaudeCodeSettingsContent>,
+
     /// Whether or not to enable Vim mode.
     ///
     /// Default: false
@@ -586,7 +599,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
-        title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
+        title_bar, claude_code, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
         instrumentation,
     },
     // A malformed permission policy must not be dropped in favor of default allowances.

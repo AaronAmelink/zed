@@ -133,12 +133,44 @@ pub struct ClaudeHookInput {
     pub session_id: Option<String>,
     #[serde(default)]
     pub tool_use_id: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub message: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub notification_type: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ClaudeToolInput {
     #[serde(default)]
     pub file_path: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub command: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub pattern: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub url: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub prompt: Option<String>,
+}
+
+/// Zed shows only the start of these texts, and a request has a size limit.
+const MAX_HOOK_TEXT_CHARACTERS: usize = 500;
+
+/// Other tools may use these names for values that are not text, which must
+/// not make the whole event unreadable.
+fn text_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => {
+            Some(text.chars().take(MAX_HOOK_TEXT_CHARACTERS).collect())
+        }
+        _ => None,
+    })
 }
 
 impl ClaudeHookInput {
@@ -294,6 +326,26 @@ mod claude_bridge_tests {
 
         assert!(ClaudeHookInput::parse("not json").is_err());
         assert!(ClaudeHookInput::parse(r#"{"tool_name":"Edit"}"#).is_err());
+    }
+
+    #[test]
+    fn test_parse_hook_input_texts() {
+        let long = "x".repeat(2000);
+        let input = ClaudeHookInput::parse(&format!(
+            r#"{{"hook_event_name":"Notification","message":"{long}","notification_type":"idle_prompt",
+                "prompt":"hi","tool_input":{{"command":["a"],"url":"u","pattern":"p",
+                "description":"d","prompt":7}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(input.message.map(|message| message.len()), Some(500));
+        assert_eq!(input.notification_type.as_deref(), Some("idle_prompt"));
+        assert_eq!(input.prompt.as_deref(), Some("hi"));
+        let tool_input = input.tool_input.unwrap();
+        assert_eq!(tool_input.command, None);
+        assert_eq!(tool_input.prompt, None);
+        assert_eq!(tool_input.url.as_deref(), Some("u"));
+        assert_eq!(tool_input.pattern.as_deref(), Some("p"));
+        assert_eq!(tool_input.description.as_deref(), Some("d"));
     }
 
     #[test]

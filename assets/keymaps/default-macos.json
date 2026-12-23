@@ -1931,4 +1931,19 @@
       "alt-up": "folder_editor::OpenParent",
     },
   },
+  {
+    "context": "Workspace",
+    "bindings": {
+      "alt-shift-j": "claude_code::ToggleBoard",
+    },
+  },
+  {
+    "context": "ClaudeBoard",
+    "bindings": {
+      "enter": "claude_code::OpenSession",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "f5": "claude_code::RefreshBoard",
+    },
+  },
 ]

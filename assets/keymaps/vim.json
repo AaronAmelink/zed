@@ -1519,4 +1519,23 @@
       "q": "menu::Cancel",
     },
   },
+  {
+    "context": "ClaudeBoard",
+    "bindings": {
+      "j": "menu::SelectNext",
+      "k": "menu::SelectPrevious",
+      "g g": "menu::SelectFirst",
+      "shift-g": "menu::SelectLast",
+      "o": "claude_code::OpenSession",
+      "l": "claude_code::OpenSession",
+      "r": "claude_code::RefreshBoard",
+      "q": "pane::CloseActiveItem",
+      "shift-h": "pane::ActivatePreviousItem",
+      "shift-l": "pane::ActivateNextItem",
+      "ctrl-h": "workspace::ActivatePaneLeft",
+      "ctrl-j": "workspace::ActivatePaneDown",
+      "ctrl-k": "workspace::ActivatePaneUp",
+      "ctrl-l": "workspace::ActivatePaneRight",
+    },
+  },
 ]

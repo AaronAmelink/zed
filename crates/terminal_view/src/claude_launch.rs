@@ -1,27 +1,39 @@
 use crate::{
     TerminalView,
     claude_code::{CLAUDE_CODE_COMMAND, CLAUDE_CODE_LABEL, is_claude_code_command_word},
-    terminal_panel::TerminalPanel,
+    terminal_panel::{TerminalPanel, prepare_task_for_spawn},
 };
 use anyhow::{Context as _, Result};
-use gpui::{App, AsyncWindowContext, Entity, Task, WeakEntity, Window};
-use project::TaskSourceKind;
+use gpui::{
+    App, AppContext as _, AsyncWindowContext, Bounds, Entity, Task, WeakEntity, Window, font, px,
+    size,
+};
+use project::{Project, TaskSourceKind};
+use settings::Settings as _;
 use task::{
     RevealStrategy, RevealTarget, Shell, ShellBuilder, ShellKind, SpawnInTerminal, TaskContext,
     TaskTemplate,
 };
-use workspace::Workspace;
+use terminal::{MouseInputMode, TerminalBounds, terminal_settings::TerminalSettings};
+use theme_settings::ThemeSettings;
+use ui::rems;
+use workspace::{Pane, Workspace};
 
 /// Starts a new Claude Code session in a center terminal, optionally with a
-/// first prompt. An open modal keeps the focus.
+/// first prompt. `RevealStrategy::Always` shows the terminal, unless a modal
+/// is open, which keeps the focus; anything else leaves the user where they are.
 pub(crate) fn start_claude_code(
     workspace: WeakEntity<Workspace>,
     prompt: Option<String>,
+    reveal: RevealStrategy,
     window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<Entity<TerminalView>>> {
     window.spawn(cx, async move |cx| {
         let spawn = claude_code_spawn(&workspace, prompt.as_deref(), cx).await?;
+        if reveal != RevealStrategy::Always {
+            return spawn_in_background(&workspace, spawn, cx).await;
+        }
         let panel = workspace
             .update(cx, |workspace, cx| workspace.panel::<TerminalPanel>(cx))?
             .context("the terminal panel is not available")?;
@@ -36,6 +48,113 @@ pub(crate) fn start_claude_code(
             })?
             .context("the new terminal was closed")
     })
+}
+
+/// The terminal panel activates the terminals it spawns, so this adds the tab
+/// itself.
+async fn spawn_in_background(
+    workspace: &WeakEntity<Workspace>,
+    spawn: SpawnInTerminal,
+    cx: &mut AsyncWindowContext,
+) -> Result<Entity<TerminalView>> {
+    let creating = workspace.update(cx, |workspace, cx| {
+        let project = workspace.project().read(cx);
+        anyhow::ensure!(!project.is_via_collab(), "cannot spawn tasks as a guest");
+        anyhow::ensure!(
+            project.supports_terminal(cx),
+            "terminal not yet supported for remote projects"
+        );
+        let shell = shell_for_spawn(&spawn, project, cx);
+        let spawn = prepare_task_for_spawn(&spawn, &shell, project.path_style(cx).is_windows());
+        Ok(workspace
+            .project()
+            .update(cx, |project, cx| project.create_terminal_task(spawn, cx)))
+    })??;
+    let terminal = creating.await?;
+    workspace.update_in(cx, |workspace, window, cx| {
+        let pane = workspace.active_pane().clone();
+        // A terminal gets its size when it is first drawn, which this one
+        // may not be for a long time.
+        let bounds = terminal_bounds_in(workspace, &pane, window, cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.set_size(bounds);
+            terminal.sync(MouseInputMode::LocalSelection, window, cx);
+        });
+        let view = cx.new(|cx| {
+            TerminalView::new(
+                terminal.clone(),
+                workspace.weak_handle(),
+                workspace.database_id(),
+                workspace.project().downgrade(),
+                window,
+                cx,
+            )
+        });
+        pane.update(cx, |pane, cx| {
+            pane.add_item_inner(
+                Box::new(view.clone()),
+                false,
+                false,
+                false,
+                None,
+                window,
+                cx,
+            )
+        });
+        view
+    })
+}
+
+/// What a terminal shown in this pane would measure, roughly.
+fn terminal_bounds_in(
+    workspace: &Workspace,
+    pane: &Entity<Pane>,
+    window: &Window,
+    cx: &App,
+) -> TerminalBounds {
+    let terminal_settings = TerminalSettings::get_global(cx);
+    let theme_settings = ThemeSettings::get_global(cx);
+    let font_family = terminal_settings.font_family.as_ref().map_or_else(
+        || theme_settings.buffer_font.family.clone(),
+        |font_family| font_family.0.clone().into(),
+    );
+    let font_size = terminal_settings.font_size.map_or_else(
+        || theme_settings.buffer_font_size(cx),
+        |font_size| theme_settings::adjusted_font_size(font_size, cx),
+    );
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(&font(font_family));
+    let cell_width = text_system
+        .em_advance(font_id, font_size)
+        .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size))
+        .max(px(1.));
+    let line_height = font_size * terminal_settings.line_height.value();
+    let pane_size = workspace
+        .bounding_box_for_pane(pane)
+        .map_or_else(|| window.viewport_size(), |bounds| bounds.size);
+    let tab_bar_height = rems(2.).to_pixels(window.rem_size());
+    TerminalBounds::new(
+        line_height,
+        cell_width,
+        Bounds {
+            origin: Default::default(),
+            size: size(
+                pane_size.width - cell_width,
+                (pane_size.height - tab_bar_height).max(line_height),
+            ),
+        },
+    )
+}
+
+/// The same choice of shell as `TerminalPanel::spawn_task`.
+fn shell_for_spawn(spawn: &SpawnInTerminal, project: &Project, cx: &App) -> Shell {
+    let remote_shell = project
+        .remote_client()
+        .and_then(|remote_client| remote_client.read(cx).shell());
+    match remote_shell {
+        Some(remote_shell) if spawn.shell == Shell::System => Shell::Program(remote_shell),
+        _ => spawn.shell.clone(),
+    }
 }
 
 /// The user's Claude Code task, or a built-in one, with the prompt as its last
@@ -96,14 +215,7 @@ async fn claude_code_spawn(
     if let Some(prompt) = prompt {
         let shell_kind = workspace.update(cx, |workspace, cx| {
             let project = workspace.project().read(cx);
-            // Same choice of shell as `TerminalPanel::spawn_task`.
-            let remote_shell = project
-                .remote_client()
-                .and_then(|remote_client| remote_client.read(cx).shell());
-            let shell = match remote_shell {
-                Some(remote_shell) if spawn.shell == Shell::System => Shell::Program(remote_shell),
-                _ => spawn.shell.clone(),
-            };
+            let shell = shell_for_spawn(&spawn, project, cx);
             ShellBuilder::new(&shell, project.path_style(cx).is_windows()).kind()
         })?;
         let quoted_prompt = quote_prompt(prompt, shell_kind)?;
@@ -210,8 +322,8 @@ fn quote_for_cmd(prompt: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{terminal_panel::prepare_task_for_spawn, tests::init_test_with_window};
-    use gpui::{AppContext as _, TestAppContext};
+    use crate::tests::init_test_with_window;
+    use gpui::TestAppContext;
     use pretty_assertions::assert_eq;
     use project::{Project, WorktreeId, task_store::TaskSettingsLocation};
     use serde_json::json;

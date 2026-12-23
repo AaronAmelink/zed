@@ -690,6 +690,26 @@ pub fn init(
     agent_panel::init(cx);
     statusline_segment::init(cx);
     claude_code_review::init(cx);
+    terminal_view::claude_notifications::set_system_notifier(
+        terminal_view::claude_notifications::SystemNotifier {
+            show: |cx, tag, title, body, on_response| {
+                system_notifications::show(
+                    cx,
+                    system_notifications::NotificationTag::new(tag),
+                    title,
+                    body,
+                    on_response,
+                )
+            },
+            dismiss: |cx, tag| {
+                system_notifications::dismiss(
+                    cx,
+                    &system_notifications::NotificationTag::new(tag),
+                )
+            },
+        },
+        cx,
+    );
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
