@@ -1917,4 +1917,18 @@
       "alt-down": "file_slots::MoveSlotDown",
     },
   },
+  {
+    "context": "Workspace",
+    "bindings": {
+      "alt-shift-n": "folder_editor::OpenFolder",
+    },
+  },
+  {
+    "context": "FolderEditor > Editor",
+    "bindings": {
+      "backspace": "folder_editor::Backspace",
+      "cmd-enter": "folder_editor::OpenEntry",
+      "alt-up": "folder_editor::OpenParent",
+    },
+  },
 ]

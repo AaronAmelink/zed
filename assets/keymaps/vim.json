@@ -1488,4 +1488,35 @@
       "q": "menu::Cancel",
     },
   },
+  {
+    "context": "Editor && VimControl && vim_mode == normal && mode == full && !VimCount && !VimWaiting && !menu",
+    "bindings": {
+      "-": "folder_editor::OpenFolder",
+    },
+  },
+  {
+    "context": "FolderEditor > Editor && VimControl && vim_mode == normal && !VimWaiting && !menu",
+    "bindings": {
+      "-": "folder_editor::OpenParent",
+      "enter": "folder_editor::OpenEntry",
+      "c c": "folder_editor::ChangeName",
+      "shift-s": "folder_editor::ChangeName",
+    },
+  },
+  {
+    "context": "FolderEditor > Editor && vim_mode == insert",
+    "bindings": {
+      "backspace": "folder_editor::Backspace",
+    },
+  },
+  {
+    "context": "FolderChangeReview",
+    "bindings": {
+      "j": "menu::SelectNext",
+      "k": "menu::SelectPrevious",
+      "y": "menu::Confirm",
+      "n": "menu::Cancel",
+      "q": "menu::Cancel",
+    },
+  },
 ]

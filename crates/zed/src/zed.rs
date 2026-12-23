@@ -6352,6 +6352,7 @@ mod tests {
                 "feedback",
                 "file_finder",
                 "file_slots",
+                "folder_editor",
                 "git",
                 "git_graph",
                 "git_panel",
@@ -6607,6 +6608,7 @@ mod tests {
             outline_panel::init(cx);
             database_ui::init(cx);
             file_slots::init(cx);
+            folder_editor::init(cx);
             terminal_view::init(cx);
             let credentials_provider = zed_credentials_provider::global(cx);
             copilot_chat::init(

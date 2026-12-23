@@ -113,6 +113,7 @@ feature_flags.workspace = true
 feedback.workspace = true
 file_finder.workspace = true
 file_slots.workspace = true
+folder_editor.workspace = true
 fs.workspace = true
 futures.workspace = true
 git.workspace = true

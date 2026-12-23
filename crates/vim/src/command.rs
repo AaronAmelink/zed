@@ -465,17 +465,11 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
             return;
         }
         if action.filename.is_empty() {
-            if let Some(workspace) = vim.workspace(window, cx) {
-                workspace.update(cx, |workspace, cx| {
-                    workspace
-                        .save_active_item(
-                            action.save_intent.unwrap_or(SaveIntent::Save),
-                            window,
-                            cx,
-                        )
-                        .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
-                });
-            }
+            // Dispatched so that views which handle saving themselves get `:w` too.
+            let save = workspace::Save {
+                save_intent: action.save_intent,
+            };
+            window.dispatch_action(save.boxed_clone(), cx);
             return;
         }
         vim.update_editor(cx, |_, editor, cx| {

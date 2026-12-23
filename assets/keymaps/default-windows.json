@@ -1845,4 +1845,20 @@
       "alt-down": "file_slots::MoveSlotDown",
     },
   },
+  {
+    "context": "Workspace",
+    "use_key_equivalents": true,
+    "bindings": {
+      "shift-alt-n": "folder_editor::OpenFolder",
+    },
+  },
+  {
+    "context": "FolderEditor > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "backspace": "folder_editor::Backspace",
+      "ctrl-enter": "folder_editor::OpenEntry",
+      "alt-up": "folder_editor::OpenParent",
+    },
+  },
 ]

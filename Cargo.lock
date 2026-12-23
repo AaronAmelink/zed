@@ -6680,6 +6680,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "folder_editor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "command_palette",
+ "db",
+ "editor",
+ "file_icons",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "language",
+ "log",
+ "menu",
+ "multi_buffer",
+ "project",
+ "project_panel",
+ "rand 0.9.4",
+ "serde_json",
+ "settings",
+ "text",
+ "ui",
+ "util",
+ "vim",
+ "workspace",
+ "worktree",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23816,6 +23846,7 @@ dependencies = [
  "feedback",
  "file_finder",
  "file_slots",
+ "folder_editor",
  "fs",
  "futures 0.3.34",
  "git",
