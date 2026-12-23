@@ -149,6 +149,31 @@ async fn catalog_columns(
 }
 
 impl SqlClient {
+    pub async fn primary_key_columns(
+        &self,
+        session: &QuerySession,
+        statement: &str,
+        columns: &[String],
+    ) -> Result<Vec<usize>> {
+        let dialect = self.dialect();
+        let source = SqlSource::parse(dialect, statement, columns)?;
+        let mut checkout = self.checkout(session).await?;
+        let catalog = catalog_columns(&mut checkout.connection, dialect, &source.table).await;
+        let catalog = checkout.finish(catalog)?;
+        let key = catalog
+            .iter()
+            .filter(|column| column.details.is_primary_key)
+            .map(|column| {
+                source.columns.iter().position(|selected| {
+                    selected
+                        .as_ref()
+                        .is_some_and(|selected| dialect.names_match(&column.name, selected))
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        Ok(key.unwrap_or_default())
+    }
+
     pub async fn column_details(
         &self,
         session: &QuerySession,

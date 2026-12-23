@@ -12,7 +12,11 @@ use super::{
     ResultsStatus, ResultsView, filtering::RowFilter, shared_rows, summary, table_contents,
     table_rows,
 };
-use crate::{LoadMoreRows, RefreshResults, query_history, staged_changes::StagedChanges};
+use crate::{
+    LoadMoreRows, RefreshResults,
+    query_history::{self, failed_outcome},
+    staged_changes::StagedChanges,
+};
 
 /// How to run the statement of the results again.
 pub(super) struct Reload {
@@ -145,9 +149,12 @@ impl ResultsView {
             .map_or(&self.statement, |filter| &filter.statement)
             .clone();
         let history_statement = statement.clone();
+        let parameters = self.parameters.clone();
         let started_at = Instant::now();
         let output = Tokio::spawn_result(cx, async move {
-            client.run_with_limit(&session, &statement, row_limit).await
+            client
+                .run_with_parameters(&session, &statement, &parameters, row_limit)
+                .await
         });
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let output = output.await;
@@ -163,7 +170,7 @@ impl ResultsView {
                     }
                     Err(error) => {
                         this.report_error(&error, cx);
-                        format!("failed: {}", crate::error_message(&error))
+                        failed_outcome(&error, &this.parameters)
                     }
                 };
                 query_history::record(

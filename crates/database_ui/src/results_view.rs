@@ -7,6 +7,8 @@ mod follow_reference;
 mod load_more;
 mod mouse;
 mod paste;
+mod pinning;
+mod referencing;
 mod saving;
 mod search;
 mod staging;
@@ -20,7 +22,7 @@ use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc, time::Duration};
 use anyhow::{Result, ensure};
 use database_client::{
     ColumnDetails, DatabaseClient, DatabaseKind, DocumentId, DuplicableColumns, MAX_QUERY_ROWS,
-    QueryOutput, QuerySession,
+    Parameter, QueryOutput, QuerySession,
 };
 use editor::Editor;
 use fs::Fs;
@@ -34,7 +36,7 @@ use tabular_data_preview::{
     TableView,
     types::{LineNumber, TableCell, TableLikeContent},
 };
-use ui::{SpinnerLabel, prelude::*, table_row::TableRow};
+use ui::{SpinnerLabel, Tooltip, prelude::*, table_row::TableRow};
 use util::ResultExt as _;
 use workspace::{
     Workspace,
@@ -48,10 +50,13 @@ use crate::{
     error_message, is_open,
     query_view::QueryView,
     safeguards::{Safeguards, color_stripe, tab_icon},
+    selection_totals::{SelectionTotals, selection_totals},
     staged_changes::{StagedChanges, Value},
 };
 
 const MAX_TOOLTIP_CHARACTERS: usize = 200;
+/// Totals of more cells than this are worked out in the background.
+const MAX_FOREGROUND_TOTAL_CELLS: usize = 10_000;
 
 /// The server session of a query editor, which its result tabs edit cells in.
 #[derive(Clone, Default)]
@@ -98,6 +103,8 @@ pub enum ResultsStatus {
 /// The rows returned by one run of a statement.
 pub struct ResultsView {
     title: SharedString,
+    /// Its own id, which drawing its tab has no context to ask for.
+    tab_id: EntityId,
     workspace: WeakEntity<Workspace>,
     /// The editor whose session these results belong to.
     query_view: WeakEntity<QueryView>,
@@ -105,6 +112,8 @@ pub struct ResultsView {
     pub(crate) table: Entity<TableView>,
     /// The statement that returned these results, which the editor may no longer contain.
     statement: String,
+    /// The values of the statement's parameters, for running it again.
+    parameters: Vec<Parameter>,
     /// The condition that the server filters the rows by, if any.
     filter: Option<filtering::RowFilter>,
     pub(crate) filter_input: Option<Entity<Editor>>,
@@ -140,18 +149,24 @@ pub struct ResultsView {
     context_menu: Option<mouse::OpenContextMenu>,
     /// One per column once the catalog has answered, and empty until then.
     pub(crate) column_details: Vec<Option<ColumnDetails>>,
+    /// The result columns of the primary key, once the catalog has answered.
+    pub(crate) primary_key: Vec<usize>,
+    /// Set while more than one cell is selected.
+    pub(crate) selection_totals: Option<SelectionTotals>,
+    selection_totals_task: Option<Task<()>>,
     column_details_task: Option<Task<()>>,
     /// Whether the statement is one whose rows can be added and removed.
     pub(crate) has_editable_rows: bool,
     /// The table has no cell to select until it has sorted its rows in the background.
     initial_selection: Option<Subscription>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl ResultsView {
     pub fn new(
         title: SharedString,
         statement: String,
+        parameters: Vec<Parameter>,
         output: QueryOutput,
         summary: SharedString,
         connection: ResultsConnection,
@@ -180,6 +195,7 @@ impl ResultsView {
         let focus_handle = cx.focus_handle();
         let subscriptions = [
             cx.subscribe_in(&table, window, Self::handle_table_event),
+            cx.observe(&table, |this, _, cx| this.update_selection_totals(cx)),
             cx.observe_keystrokes(Self::drop_unused_count),
             cx.on_focus(&focus_handle, window, |this, window, cx| {
                 this.table
@@ -191,11 +207,13 @@ impl ResultsView {
         ];
         let mut results = Self {
             title,
+            tab_id: cx.entity_id(),
             workspace,
             query_view,
             connection,
             table,
             statement,
+            parameters,
             filter: None,
             filter_input: None,
             columns: output.columns,
@@ -220,6 +238,9 @@ impl ResultsView {
             cell_input: None,
             context_menu: None,
             column_details: Vec::new(),
+            primary_key: Vec::new(),
+            selection_totals: None,
+            selection_totals_task: None,
             column_details_task: None,
             has_editable_rows: false,
             initial_selection: Some(initial_selection),
@@ -243,6 +264,47 @@ impl ResultsView {
         self.filter
             .as_ref()
             .map_or(&self.statement, |filter| &filter.statement)
+    }
+
+    fn update_selection_totals(&mut self, cx: &mut Context<Self>) {
+        let cells = self.table.read(cx).selected_cells();
+        if cells.len() < 2 {
+            self.selection_totals_task = None;
+            if self.selection_totals.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let values = cells
+            .into_iter()
+            .map(|(row, column)| self.shown_value(row, column))
+            .collect::<Vec<_>>();
+        if values.len() <= MAX_FOREGROUND_TOTAL_CELLS {
+            self.selection_totals_task = None;
+            self.selection_totals = Some(selection_totals(&values));
+            cx.notify();
+            return;
+        }
+        // Those of the previous selection would be wrong meanwhile.
+        self.selection_totals = None;
+        let totals = cx.background_spawn(async move { selection_totals(&values) });
+        self.selection_totals_task = Some(cx.spawn(async move |this, cx| {
+            let totals = totals.await;
+            this.update(cx, |this, cx| {
+                this.selection_totals = Some(totals);
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    /// Like [`Self::current_value`], without copying the text of an unchanged cell.
+    fn shown_value(&self, row: usize, column: usize) -> Option<SharedString> {
+        match self.staged.value(row, column) {
+            Some(value) => value.clone().map(SharedString::from),
+            None => self.rows.get(row)?.get(column)?.clone(),
+        }
     }
 
     fn save_changes(&mut self, _: &SaveChanges, window: &mut Window, cx: &mut Context<Self>) {
@@ -421,6 +483,10 @@ impl ResultsView {
             .on_action(window.listener_for(view, Self::save_changes))
             .on_action(window.listener_for(view, Self::filter_rows))
             .on_action(window.listener_for(view, Self::view_cell))
+            .on_action(window.listener_for(view, Self::show_referencing_rows))
+            .on_action(window.listener_for(view, Self::show_table_structure))
+            .on_action(window.listener_for(view, Self::pin_results))
+            .on_action(window.listener_for(view, Self::compare_with_pinned))
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -437,11 +503,6 @@ impl ResultsView {
             vim::Mode::Visual => Some("VISUAL"),
             vim::Mode::VisualLine => Some("V-LINE"),
         };
-        let selection_size = self
-            .table
-            .read(cx)
-            .selection_size()
-            .filter(|&(rows, columns)| rows * columns > 1);
         h_flex()
             .flex_none()
             .w_full()
@@ -474,11 +535,16 @@ impl ResultsView {
                                 .color(Color::Modified),
                         )
                     })
-                    .when_some(selection_size, |this, (rows, columns)| {
+                    .when_some(self.selection_totals.clone(), |this, totals| {
                         this.child(
-                            Label::new(selection_label(rows, columns))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                            div()
+                                .id("selection-totals")
+                                .tooltip(Tooltip::text(totals.tooltip))
+                                .child(
+                                    Label::new(totals.label)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
                         )
                     })
                     .when(is_working, |this| this.child(SpinnerLabel::new()))
@@ -527,12 +593,6 @@ impl ResultsView {
 fn unsaved_changes(count: usize) -> String {
     let noun = if count == 1 { "change" } else { "changes" };
     format!("{count} unsaved {noun}")
-}
-
-fn selection_label(rows: usize, columns: usize) -> String {
-    let row_noun = if rows == 1 { "row" } else { "rows" };
-    let column_noun = if columns == 1 { "column" } else { "columns" };
-    format!("{rows} {row_noun} × {columns} {column_noun} selected")
 }
 
 pub fn access_label(read_only: bool) -> Label {
@@ -692,20 +752,25 @@ impl Item for ResultsView {
     }
 
     fn tab_icon(&self, _: &Window, cx: &App) -> Option<Icon> {
-        Some(tab_icon(
-            IconName::Table,
-            self.connection.safeguards.color,
-            cx,
-        ))
+        let icon = match self.tab_id {
+            id if self.is_pinned(id, cx) => IconName::Pin,
+            _ => IconName::Table,
+        };
+        Some(tab_icon(icon, self.connection.safeguards.color, cx))
     }
 
-    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
+    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
         let single_line = self
             .statement
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        Some(util::truncate_and_trailoff(&single_line, MAX_TOOLTIP_CHARACTERS).into())
+        let statement = util::truncate_and_trailoff(&single_line, MAX_TOOLTIP_CHARACTERS);
+        Some(if self.is_pinned(self.tab_id, cx) {
+            format!("Pinned for comparison: {statement}").into()
+        } else {
+            statement.into()
+        })
     }
 
     fn on_removed(&self, cx: &mut Context<Self>) {

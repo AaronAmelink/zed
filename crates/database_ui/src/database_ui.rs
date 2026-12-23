@@ -5,6 +5,8 @@ mod change_review;
 mod choice_picker;
 mod clipboard_text;
 mod commands;
+mod comparison;
+mod comparison_view;
 mod completions;
 mod connection_form;
 mod connection_store;
@@ -14,12 +16,15 @@ mod database_panel;
 mod database_settings;
 mod export_format_picker;
 mod history_picker;
+mod parameter_modal;
 mod password_prompt;
 mod query_history;
 mod query_view;
 mod results_view;
 mod safeguards;
+mod selection_totals;
 mod staged_changes;
+mod structure_view;
 mod value_viewer;
 
 use gpui::{Action, App, EntityId, WeakEntity, actions};
@@ -48,7 +53,7 @@ actions!(
         ExpandSelectedEntry,
         /// Collapses the selected entry in the database panel, or selects its parent.
         CollapseSelectedEntry,
-        /// Reloads the selected entry in the database panel.
+        /// Reloads the selected entry in the database panel, or a table's structure.
         Refresh,
         /// Closes the connection that the selected entry belongs to.
         Disconnect,
@@ -146,6 +151,24 @@ actions!(
         OpenQueryHistory,
         /// Stores a null in the cell that is being edited.
         SaveNull,
+        /// Opens the rows of other tables that reference the focused row.
+        ShowReferencingRows,
+        /// Shows the columns, indexes, keys and definition of a table.
+        ShowTableStructure,
+        /// Moves to the next section of a table's structure.
+        NextStructureSection,
+        /// Moves to the previous section of a table's structure.
+        PreviousStructureSection,
+        /// Scrolls a table's structure down by a page.
+        ScrollStructurePageDown,
+        /// Scrolls a table's structure up by a page.
+        ScrollStructurePageUp,
+        /// Keeps the query results to compare others with, or lets go of them.
+        PinResults,
+        /// Opens the differences between the pinned results and these.
+        CompareWithPinned,
+        /// Shows or hides the rows of a comparison that didn't change.
+        ToggleUnchangedRows,
     ]
 );
 

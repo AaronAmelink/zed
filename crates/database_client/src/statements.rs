@@ -56,9 +56,7 @@ pub(crate) fn sql_statements(text: &str, dialect: &dyn Dialect) -> Statements {
         .err()
         .map(|error| anyhow!(error));
 
-    let line_starts = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(index, _)| index + 1))
-        .collect::<Vec<_>>();
+    let line_starts = line_starts(text);
     let mut ranges = Vec::new();
     let mut start = None;
     let mut end = 0;
@@ -84,7 +82,13 @@ pub(crate) fn sql_statements(text: &str, dialect: &dyn Dialect) -> Statements {
     Statements { ranges, error }
 }
 
-fn byte_offset(text: &str, line_starts: &[usize], location: Location) -> usize {
+pub(crate) fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(index, _)| index + 1))
+        .collect()
+}
+
+pub(crate) fn byte_offset(text: &str, line_starts: &[usize], location: Location) -> usize {
     let line = (location.line as usize).saturating_sub(1);
     let column = (location.column as usize).saturating_sub(1);
     let Some(&line_start) = line_starts.get(line) else {

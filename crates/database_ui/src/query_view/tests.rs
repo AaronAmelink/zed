@@ -386,6 +386,7 @@ async fn test_focusing_results_before_they_are_sorted_selects_a_cell(cx: &mut Te
     view.update_in(cx, |view, window, cx| {
         view.show_result(
             "SELECT id, name FROM users".into(),
+            Vec::new(),
             Ok((output(2), Duration::ZERO)),
             window,
             cx,

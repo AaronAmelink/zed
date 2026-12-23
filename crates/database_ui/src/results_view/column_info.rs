@@ -11,6 +11,7 @@ use super::ResultsView;
 impl ResultsView {
     pub(super) fn load_column_details(&mut self, cx: &mut Context<Self>) {
         self.column_details.clear();
+        self.primary_key.clear();
         self.duplicable = None;
         self.column_details_task = None;
         self.table
@@ -35,16 +36,22 @@ impl ResultsView {
                 .await
                 .context("finding the columns of the table")
                 .log_err();
-            (details, duplicable)
+            let primary_key = client
+                .primary_key_columns(&QuerySession::default(), &statement, &columns)
+                .await
+                .context("finding the primary key")
+                .log_err();
+            (details, duplicable, primary_key)
         });
         self.column_details_task = Some(cx.spawn(async move |this, cx| {
-            let Some((details, duplicable)) =
+            let Some((details, duplicable, primary_key)) =
                 catalog.await.context("loading column details").log_err()
             else {
                 return;
             };
             this.update(cx, |this, cx| {
                 this.duplicable = duplicable;
+                this.primary_key = primary_key.unwrap_or_default();
                 if let Some(details) = details {
                     this.show_column_details(details, cx);
                 }

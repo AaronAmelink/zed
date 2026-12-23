@@ -10,10 +10,11 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use database_client::{
-    DatabaseClient, DatabaseKind, MAX_QUERY_ROWS, QueryOutput, SqlDialect, TableSchema,
-    explain_statement, statement_at,
+    DatabaseClient, DatabaseKind, MAX_QUERY_ROWS, Parameter, ParameterizedStatement, QueryOutput,
+    SqlDialect, TableSchema, explain_statement, parameterized_statement, statement_at,
 };
 use editor::{Editor, EditorEvent, SelectionEffects};
+use futures::channel::oneshot;
 use gpui::{
     Action as _, AnyEntity, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     KeyContext, PromptLevel, Render, SharedString, Subscription, Task, WeakEntity, Window,
@@ -39,7 +40,8 @@ use crate::{
     error_message,
     history_picker::HistoryPicker,
     is_open,
-    query_history::{self, QueryHistoryDb},
+    parameter_modal::ParameterModal,
+    query_history::{self, QueryHistoryDb, failed_outcome},
     results_view::{
         ResultsConnection, ResultsView, SessionClaim, SharedSession, access_label, summary,
     },
@@ -473,6 +475,20 @@ impl QueryView {
         if self.query_task.is_some() {
             return;
         }
+        let parameterized = parameterized_statement(self.kind, &statement).and_then(|found| {
+            anyhow::ensure!(
+                found.is_none() || purpose == Purpose::Run,
+                "statements with parameters can't be explained"
+            );
+            Ok(found)
+        });
+        let parameterized = match parameterized {
+            Ok(parameterized) => parameterized,
+            Err(error) => {
+                self.report_unstarted(Status::Failed(error_message(&error).into()), cx);
+                return;
+            }
+        };
         let Some(claim) = self.session.claim() else {
             self.status =
                 Status::Finished("Wait until the results are done with the session".into());
@@ -485,33 +501,51 @@ impl QueryView {
         self.status = Status::Running;
         cx.notify();
 
-        // Explaining never runs the statement, so there is nothing to confirm.
-        let confirmation = match purpose {
-            Purpose::Run => confirmation_reason(
-                self.kind,
-                self.read_only,
-                self.safeguards(cx).confirm_writes,
-                &statement,
-            ),
-            Purpose::Explain => None,
-        }
-        .map(|reason| {
-            window.prompt(
-                PromptLevel::Warning,
-                &format!("Run this statement on {}?", self.connection.name),
-                Some(&reason),
-                &["Cancel", "Run"],
-                cx,
-            )
-        });
+        // Without parameters there are no values to wait for before asking.
+        let early_answer = match &parameterized {
+            Some(_) => None,
+            None => self.confirmation(&statement, None, &[], window, cx),
+        };
         let store = self.store.clone();
         let connection = self.connection.clone();
         let workspace = self.workspace.clone();
         let session = self.session.session.clone();
         self.query_task = Some(cx.spawn_in(window, async move |this, cx| {
-            if let Some(answer) = confirmation
-                && answer.await != Ok(1)
-            {
+            let (parameters, answer) = match &parameterized {
+                Some(parameterized) => {
+                    let names = parameterized.names.clone();
+                    let parameters =
+                        ParameterModal::ask(&workspace, connection.clone(), names, cx).await;
+                    let answer = match &parameters {
+                        Some(parameters) => {
+                            let answer = this.update_in(cx, |this, window, cx| {
+                                this.confirmation(
+                                    &statement,
+                                    Some(parameterized),
+                                    parameters,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            match answer {
+                                Ok(answer) => answer,
+                                Err(error) => {
+                                    log::debug!("the query editor closed before the run: {error}");
+                                    return;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    (parameters, answer)
+                }
+                None => (Some(Vec::new()), early_answer),
+            };
+            let is_confirmed = match answer {
+                Some(answer) => answer.await == Ok(1),
+                None => true,
+            };
+            let Some(parameters) = parameters.filter(|_| is_confirmed) else {
                 this.update(cx, |this, cx| {
                     this.query_task = None;
                     this.session_claim = None;
@@ -520,7 +554,7 @@ impl QueryView {
                 })
                 .log_err();
                 return;
-            }
+            };
             let client = cx.update(|window, cx| {
                 ConnectionStore::client(&store, &connection, workspace, window, cx)
             });
@@ -537,9 +571,14 @@ impl QueryView {
                     })
                     .log_err();
                     let started_at = Instant::now();
-                    Tokio::spawn_result(cx, async move { client.run(&session, &query).await })
-                        .await
-                        .map(|output| (output, started_at.elapsed()))
+                    let parameters = parameters.clone();
+                    Tokio::spawn_result(cx, async move {
+                        client
+                            .run_with_parameters(&session, &query, &parameters, MAX_QUERY_ROWS)
+                            .await
+                    })
+                    .await
+                    .map(|output| (output, started_at.elapsed()))
                 }
                 Err(error) => Err(error),
             };
@@ -548,13 +587,52 @@ impl QueryView {
                 this.session_claim = None;
                 let outcome = match &result {
                     Ok((output, elapsed)) => summary(output, *elapsed, MAX_QUERY_ROWS),
-                    Err(error) => format!("failed: {}", error_message(error)),
+                    Err(error) => failed_outcome(error, &parameters),
                 };
                 this.record_history(outcome, cx);
-                this.show_result(statement, result, window, cx);
+                this.show_result(statement, parameters, result, window, cx);
             })
             .log_err();
         }));
+    }
+
+    /// Asks whether to go ahead, if the statement that the server will get calls for that.
+    fn confirmation(
+        &self,
+        statement: &str,
+        parameterized: Option<&ParameterizedStatement>,
+        parameters: &[Parameter],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<oneshot::Receiver<usize>> {
+        // Explaining never runs the statement, so there is nothing to confirm.
+        if self.purpose == Purpose::Explain {
+            return None;
+        }
+        let sent = parameterized.map_or(statement, |parameterized| &parameterized.statement);
+        let mut reason = confirmation_reason(
+            self.kind,
+            self.read_only,
+            self.safeguards(cx).confirm_writes,
+            sent,
+        )?;
+        if parameterized.is_some() {
+            reason = format!("{reason}\n\n{sent}\n");
+            for parameter in parameters {
+                reason.push_str(&format!(
+                    "\n:{} = {}",
+                    parameter.name,
+                    parameter.value.display()
+                ));
+            }
+        }
+        Some(window.prompt(
+            PromptLevel::Warning,
+            &format!("Run this statement on {}?", self.connection.name),
+            Some(&reason),
+            &["Cancel", "Run"],
+            cx,
+        ))
     }
 
     fn record_history(&mut self, outcome: String, cx: &App) {
@@ -650,6 +728,7 @@ impl QueryView {
     fn show_result(
         &mut self,
         statement: String,
+        parameters: Vec<Parameter>,
         result: Result<(QueryOutput, Duration)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -661,7 +740,8 @@ impl QueryView {
                 if output.columns.is_empty() && self.purpose == Purpose::Explain {
                     self.status = Status::Finished("The server returned no plan".into());
                 } else if !output.columns.is_empty()
-                    && let Err(error) = self.open_results(statement, output, summary, window, cx)
+                    && let Err(error) =
+                        self.open_results(statement, parameters, output, summary, window, cx)
                 {
                     self.status = Status::Failed(error_message(&error).into());
                 }
@@ -675,6 +755,7 @@ impl QueryView {
     fn open_results(
         &mut self,
         statement: String,
+        parameters: Vec<Parameter>,
         output: QueryOutput,
         summary: SharedString,
         window: &mut Window,
@@ -713,6 +794,7 @@ impl QueryView {
             ResultsView::new(
                 title.into(),
                 statement,
+                parameters,
                 output,
                 summary,
                 connection,

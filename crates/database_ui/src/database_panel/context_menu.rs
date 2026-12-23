@@ -13,7 +13,7 @@ use workspace::notifications::{NotifyResultExt as _, NotifyTaskExt as _};
 use super::{DatabasePanel, Entry, EntryKind, Location};
 use crate::{
     Disconnect, EditConnection, NewQuery, OpenQuery, OpenQueryHistory, OpenSavedQuery, OpenTable,
-    Refresh, commands,
+    Refresh, ShowTableStructure, commands,
     connection_form::confirm_removal,
     connection_store::{ConnectionId, ConnectionStore},
     query_view::QueryTab,
@@ -138,6 +138,7 @@ impl DatabasePanel {
                         .entry("Copy Name", None, copy(name))
                         .entry("Copy Qualified Name", None, copy(qualified_name))
                         .separator()
+                        .action("Show Structure", Box::new(ShowTableStructure))
                         .action("Refresh", Box::new(Refresh))
                 })
             }

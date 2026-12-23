@@ -3,7 +3,9 @@
 use std::rc::Rc;
 
 use database_client::{DatabaseKind, preview_statement};
-use gpui::{App, Context, Div, Entity, Focusable as _, SharedString, WeakEntity, Window};
+use gpui::{
+    App, AppContext as _, Context, Div, Entity, Focusable as _, SharedString, WeakEntity, Window,
+};
 use gpui_tokio::Tokio;
 use util::ResultExt as _;
 use workspace::{
@@ -13,8 +15,9 @@ use workspace::{
 
 use crate::{
     AddConnection, DatabasePanel, Disconnect, EditConnection, EditConnections, NewQuery, OpenQuery,
-    OpenQueryHistory, OpenSavedQuery, OpenTable, ToggleFocus,
+    OpenQueryHistory, OpenSavedQuery, OpenTable, ShowTableStructure, ToggleFocus,
     choice_picker::{Choice, ChoicePicker},
+    comparison_view::ComparisonView,
     connection_form::ConnectionForm,
     connection_store::{self, Connection, ConnectionId, ConnectionStore},
     error_message,
@@ -22,6 +25,7 @@ use crate::{
     query_history::unix_seconds,
     query_view::{QueryTab, QueryView, SavedQuery},
     results_view::{self, ResultsView},
+    structure_view::StructureView,
 };
 
 /// Which connections a command can work with.
@@ -87,6 +91,9 @@ pub(crate) fn register(workspace: &mut Workspace) {
     workspace.register_action(|workspace, _: &OpenTable, window, cx| {
         with_connection(workspace, Need::Queries, window, cx, open_table);
     });
+    workspace.register_action(|workspace, _: &ShowTableStructure, window, cx| {
+        with_connection(workspace, Need::Queries, window, cx, pick_structure);
+    });
     workspace.register_action(|workspace, _: &OpenQueryHistory, window, cx| {
         with_connection(workspace, Need::Queries, window, cx, open_history);
     });
@@ -128,6 +135,8 @@ fn register_tab_actions(
         ResultsView::register_actions(element, &results, window)
     } else if let Some(query) = item.downcast::<QueryView>() {
         QueryView::register_actions(element, &query, window)
+    } else if let Some(comparison) = item.downcast::<ComparisonView>() {
+        ComparisonView::register_actions(element, &comparison, window)
     } else {
         element
     }
@@ -161,6 +170,10 @@ fn implied_connection(
     let of_active_tab = workspace.active_item(cx).and_then(|item| {
         if let Some(query) = item.downcast::<QueryView>() {
             Some(query.read(cx).connection_id().clone())
+        } else if let Some(structure) = item.downcast::<StructureView>() {
+            Some(structure.read(cx).connection_id().clone())
+        } else if let Some(comparison) = item.downcast::<ComparisonView>() {
+            Some(comparison.read(cx).connection_id().clone())
         } else {
             item.downcast::<ResultsView>()
                 .map(|results| results.read(cx).connection_id().clone())
@@ -249,7 +262,7 @@ fn open_in_workspace(
 }
 
 /// Opens an empty picker, or closes the one that is open.
-fn show_picker(
+pub(crate) fn show_picker(
     workspace: &mut Workspace,
     placeholder: &'static str,
     nothing_found: &'static str,
@@ -410,7 +423,79 @@ pub(crate) fn open_table(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    const PLACEHOLDER: &str = "Open a table…";
+    pick_table(
+        connection,
+        "Open a table…",
+        open_preview,
+        workspace,
+        window,
+        cx,
+    );
+}
+
+fn pick_structure(
+    connection: ConnectionId,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    pick_table(
+        connection,
+        "Show the structure of…",
+        |connection, _, path, workspace, window, cx| {
+            open_structure(connection, path.to_vec(), workspace, window, cx);
+        },
+        workspace,
+        window,
+        cx,
+    );
+}
+
+pub(crate) fn open_structure(
+    connection: ConnectionId,
+    path: Vec<String>,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let existing = workspace
+        .items_of_type::<StructureView>(cx)
+        .find(|view| view.read(cx).shows(&connection, &path));
+    if let Some(view) = existing {
+        workspace.activate_item(&view, true, true, window, cx);
+        return;
+    }
+    let Some(store) = store(workspace, cx) else {
+        return;
+    };
+    let languages = workspace.project().read(cx).languages().clone();
+    let weak_workspace = workspace.weak_handle();
+    let view = cx.new(|cx| {
+        StructureView::new(
+            store,
+            weak_workspace,
+            connection,
+            path,
+            languages,
+            window,
+            cx,
+        )
+    });
+    workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+}
+
+/// What to do with the table that was picked.
+type TableCommand =
+    fn(ConnectionId, DatabaseKind, &[String], &mut Workspace, &mut Window, &mut Context<Workspace>);
+
+fn pick_table(
+    connection: ConnectionId,
+    placeholder: &'static str,
+    command: TableCommand,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     const NOTHING_FOUND: &str = "No tables";
 
     let Some(store) = store(workspace, cx) else {
@@ -419,7 +504,7 @@ pub(crate) fn open_table(
     let Some(kind) = kind_of(&connection, workspace, cx) else {
         return;
     };
-    let Some(mut picker) = show_picker(workspace, PLACEHOLDER, NOTHING_FOUND, window, cx) else {
+    let Some(mut picker) = show_picker(workspace, placeholder, NOTHING_FOUND, window, cx) else {
         return;
     };
     let prompts_before = store.read(cx).password_prompt_count();
@@ -433,7 +518,7 @@ pub(crate) fn open_table(
         // The password prompt took the place of the picker.
         if was_prompted && client.is_ok() {
             let reopened = workspace.update_in(cx, |workspace, window, cx| {
-                show_picker(workspace, PLACEHOLDER, NOTHING_FOUND, window, cx)
+                show_picker(workspace, placeholder, NOTHING_FOUND, window, cx)
             })?;
             let Some(reopened) = reopened else {
                 return Ok(());
@@ -460,7 +545,7 @@ pub(crate) fn open_table(
         let choices = paths.map(|paths| {
             paths
                 .into_iter()
-                .map(|path| table_choice(path, kind, &connection, weak_workspace.clone()))
+                .map(|path| table_choice(path, kind, command, &connection, weak_workspace.clone()))
                 .collect()
         });
         picker.update_in(cx, |picker, window, cx| {
@@ -474,6 +559,7 @@ pub(crate) fn open_table(
 fn table_choice(
     path: Vec<String>,
     kind: DatabaseKind,
+    command: TableCommand,
     connection: &ConnectionId,
     workspace: WeakEntity<Workspace>,
 ) -> Choice {
@@ -483,7 +569,7 @@ fn table_choice(
         label,
         detail: None,
         open: open_in_workspace(workspace, move |workspace, window, cx| {
-            open_preview(connection.clone(), kind, &path, workspace, window, cx);
+            command(connection.clone(), kind, &path, workspace, window, cx);
         }),
     }
 }

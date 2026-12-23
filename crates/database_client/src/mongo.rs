@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures::TryStreamExt as _;
 use mongodb::{
-    Client, ClientSession, Collection,
+    Client, ClientSession, Collection, IndexModel,
     bson::{Bson, Document, doc},
     error::ErrorKind,
     options::ClientOptions,
@@ -15,6 +15,7 @@ use crate::{
     cell_edit::{CellEdit, DocumentId},
     row_changes::{AppliedCell, AppliedRow, RowChange, execution_order, updated_cell},
     statements,
+    table_structure::{INDEX_HEADERS, StructureRow, StructureSection, TableStructure},
 };
 
 const SERVER_SELECTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -103,6 +104,36 @@ impl MongoClient {
             .into_iter()
             .map(|name| ExplorerNode::new(name, kind))
             .collect())
+    }
+
+    /// A collection has indexes, but declares no fields.
+    pub async fn table_structure(&self, path: &[String]) -> Result<TableStructure> {
+        let (database, collection) = match path {
+            [database, collection] => (database.as_str(), collection),
+            [collection] => (
+                self.default_database
+                    .as_deref()
+                    .context("the connection names no database")?,
+                collection,
+            ),
+            _ => bail!("{} is not a collection", path.join("/")),
+        };
+        let indexes = async {
+            let cursor = self
+                .client
+                .database(database)
+                .collection::<Document>(collection)
+                .list_indexes()
+                .await?;
+            let indexes = cursor.try_collect::<Vec<_>>().await?;
+            Ok(indexes.into_iter().map(index_row).collect())
+        }
+        .await;
+        Ok(TableStructure {
+            sections: vec![StructureSection::new("Indexes", INDEX_HEADERS, indexes)],
+            definition: None,
+            note: Some("Fields aren't declared in MongoDB"),
+        })
     }
 
     pub async fn table_schemas(&self) -> Result<Vec<TableSchema>> {
@@ -441,6 +472,35 @@ fn document_cells(document: &Document, columns: &[String]) -> Vec<AppliedCell> {
             })
         })
         .collect()
+}
+
+fn index_row(index: IndexModel) -> StructureRow {
+    let method = index
+        .keys
+        .values()
+        .find_map(Bson::as_str)
+        .unwrap_or("btree")
+        .to_string();
+    let keys = index
+        .keys
+        .iter()
+        .map(|(field, order)| format!("{field}: {order}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let options = index.options.unwrap_or_default();
+    let is_unique = options.unique.unwrap_or(false);
+    let condition = options
+        .partial_filter_expression
+        .map_or_else(String::new, |filter| {
+            Bson::Document(filter).into_relaxed_extjson().to_string()
+        });
+    StructureRow::new(vec![
+        options.name.unwrap_or_default(),
+        keys,
+        if is_unique { "yes" } else { "no" }.to_string(),
+        method,
+        condition,
+    ])
 }
 
 pub(crate) fn can_rerun(text: &str) -> bool {

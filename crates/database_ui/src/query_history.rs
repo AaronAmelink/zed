@@ -5,13 +5,14 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use database_client::Parameter;
 use db::{
     sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
     sqlez_macros::sql,
 };
 use gpui::App;
 
-use crate::connection_store::ConnectionId;
+use crate::{connection_store::ConnectionId, error_message};
 
 const MAX_STATEMENTS_PER_CONNECTION: i64 = 1_000;
 
@@ -157,6 +158,16 @@ pub fn record(
         cx,
         move || async move { history.add(&connection, entry).await },
     );
+}
+
+/// What to remember about a failed statement. A server's error may quote the values of
+/// parameters, which are never written to disk.
+pub fn failed_outcome(error: &anyhow::Error, parameters: &[Parameter]) -> String {
+    if parameters.is_empty() {
+        format!("failed: {}", error_message(error))
+    } else {
+        "failed".to_string()
+    }
 }
 
 pub fn unix_seconds() -> i64 {

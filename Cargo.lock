@@ -4835,6 +4835,7 @@ dependencies = [
  "util",
  "vim",
  "workspace",
+ "zed_actions",
  "zed_credentials_provider",
 ]
 

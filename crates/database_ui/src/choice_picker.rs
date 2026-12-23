@@ -22,6 +22,8 @@ pub struct Choice {
 
 pub struct ChoicePicker {
     pub(crate) picker: Entity<Picker<ChoiceListDelegate>>,
+    /// Ends with the picker.
+    details_task: Option<Task<()>>,
 }
 
 impl ChoicePicker {
@@ -43,7 +45,24 @@ impl ChoicePicker {
             selected_index: 0,
         };
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
-        Self { picker }
+        Self {
+            picker,
+            details_task: None,
+        }
+    }
+
+    /// Keeps the task that fills in details while the picker is open.
+    pub fn load_details(&mut self, task: Task<()>) {
+        self.details_task = Some(task);
+    }
+
+    pub fn set_detail(&mut self, index: usize, detail: SharedString, cx: &mut Context<Self>) {
+        self.picker.update(cx, |picker, cx| {
+            if let Some(choice) = picker.delegate.choices.get_mut(index) {
+                choice.detail = Some(detail);
+                cx.notify();
+            }
+        });
     }
 
     /// Lists `choices`, or says why there are none.
@@ -106,6 +125,14 @@ pub struct ChoiceListDelegate {
 }
 
 impl ChoiceListDelegate {
+    #[cfg(test)]
+    pub(crate) fn details(&self) -> Vec<String> {
+        self.choices
+            .iter()
+            .filter_map(|choice| choice.detail.as_ref().map(ToString::to_string))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn matched_labels(&self) -> Vec<String> {
         self.matches

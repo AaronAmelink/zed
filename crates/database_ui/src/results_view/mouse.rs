@@ -13,7 +13,8 @@ use super::{ResultsView, editing::EditStart, vim::Mode};
 use crate::{
     CopyCells, CopyResultsAs, CopyRows, DeleteRows, DiscardChanges, DuplicateRow, EditCell,
     EditCellInWindow, ExportResults, FilterRows, FollowForeignKey, NewQuery, NewRow, RedoChange,
-    RefreshResults, SaveNull, ShowQuery, UndoChange, ViewCell, results_view::cell_input::Caret,
+    RefreshResults, SaveNull, ShowQuery, ShowReferencingRows, UndoChange, ViewCell,
+    results_view::cell_input::Caret,
 };
 
 const READ_ONLY_REASON: &str = "This connection is read-only";
@@ -140,6 +141,7 @@ impl ResultsView {
                 })
             };
             menu.action("Follow Reference", Box::new(FollowForeignKey))
+                .action("Show Referencing Rows", Box::new(ShowReferencingRows))
                 .separator()
                 .action("New Row", Box::new(NewRow))
                 .action("Duplicate Row", Box::new(DuplicateRow))

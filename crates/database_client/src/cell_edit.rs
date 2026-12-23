@@ -45,6 +45,24 @@ pub fn ensure_editable(
     Ok(())
 }
 
+/// The path of the table or collection that a result came from.
+pub fn source_table(
+    kind: DatabaseKind,
+    statement: &str,
+    columns: &[String],
+) -> Result<Vec<String>> {
+    match SqlDialect::for_kind(kind) {
+        Some(dialect) => Ok(SqlSource::parse(dialect, statement, columns)
+            .context("can't tell which table this result comes from")?
+            .table),
+        None => {
+            ensure!(kind == DatabaseKind::Mongo, "this result has no table");
+            let (database, collection) = mongo::edit_source(statement)?;
+            Ok(database.into_iter().chain([collection]).collect())
+        }
+    }
+}
+
 /// The table behind a result, and the table column behind each result column.
 #[derive(Debug, PartialEq)]
 pub(crate) struct SqlSource {

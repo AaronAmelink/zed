@@ -29,7 +29,7 @@ use workspace::{
 use crate::{
     AddConnection, CollapseSelectedEntry, Disconnect, EditConnection, EditConnections,
     ExpandSelectedEntry, NewQuery, OpenQuery, OpenQueryHistory, OpenSavedQuery, OpenTable, Refresh,
-    ToggleFocus, commands,
+    ShowTableStructure, ToggleFocus, commands,
     connection_form::ConnectionForm,
     connection_store::{ConnectionId, ConnectionStore, connection_color},
     error_message,
@@ -293,6 +293,28 @@ impl DatabasePanel {
         };
         self.in_workspace(window, cx, move |workspace, window, cx| {
             command(connection, workspace, window, cx);
+        });
+    }
+
+    /// Leaves the action to the workspace, which asks for a table, if none is selected.
+    fn show_table_structure(
+        &mut self,
+        _: &ShowTableStructure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.selected_entry().filter(|entry| {
+            matches!(
+                entry.kind,
+                EntryKind::Node(NodeKind::Table | NodeKind::View | NodeKind::Collection)
+            )
+        }) else {
+            cx.propagate();
+            return;
+        };
+        let Location { connection, path } = entry.location.clone();
+        self.in_workspace(window, cx, move |workspace, window, cx| {
+            commands::open_structure(connection, path, workspace, window, cx);
         });
     }
 
@@ -694,6 +716,7 @@ impl Render for DatabasePanel {
             .on_action(cx.listener(|this, _: &OpenQueryHistory, window, cx| {
                 this.for_selected_connection(commands::open_history, window, cx);
             }))
+            .on_action(cx.listener(Self::show_table_structure))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::edit_connection))

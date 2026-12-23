@@ -15,7 +15,8 @@ use sqlx::{
     PgConnection, Row as _, Sqlite, SqliteConnection, Statement as _, TypeInfo as _, ValueRef as _,
     mysql::{MySqlConnectOptions, MySqlRow},
     postgres::{PgConnectOptions, PgRow},
-    sqlite::{SqliteConnectOptions, SqliteRow},
+    query::Query,
+    sqlite::{SqliteArguments, SqliteConnectOptions, SqliteRow},
 };
 
 use crate::{
@@ -170,11 +171,11 @@ macro_rules! prepared_column_names {
 
 /// Collects the result of the last statement in `$sql` that returned rows.
 macro_rules! collect_output {
-    ($connection:expr, $sql:expr, $max_rows:expr, $cell_text:path) => {{
+    ($steps:expr, $max_rows:expr, $cell_text:path) => {{
         let mut output = QueryOutput::default();
         let mut result_bytes = 0;
         let mut statement_finished = false;
-        let mut steps = sqlx::raw_sql($sql).fetch_many(&mut *$connection);
+        let mut steps = $steps;
         while let Some(step) = steps.try_next().await? {
             match step {
                 Either::Left(summary) => {
@@ -219,13 +220,25 @@ impl SqlConnection {
     ) -> Result<QueryOutput, sqlx::Error> {
         match self {
             SqlConnection::Postgres(connection) => {
-                collect_output!(connection, sql, max_rows, postgres_cell_text)
+                collect_output!(
+                    sqlx::raw_sql(sql).fetch_many(&mut *connection),
+                    max_rows,
+                    postgres_cell_text
+                )
             }
             SqlConnection::MySql(connection) => {
-                collect_output!(connection, sql, max_rows, mysql_cell_text)
+                collect_output!(
+                    sqlx::raw_sql(sql).fetch_many(&mut *connection),
+                    max_rows,
+                    mysql_cell_text
+                )
             }
             SqlConnection::Sqlite(connection) => {
-                collect_output!(connection, sql, max_rows, sqlite_cell_text)
+                collect_output!(
+                    sqlx::raw_sql(sql).fetch_many(&mut *connection),
+                    max_rows,
+                    sqlite_cell_text
+                )
             }
         }
     }
@@ -238,6 +251,14 @@ impl SqlConnection {
             SqlConnection::Sqlite(connection) => prepared_column_names!(connection, sql),
         })
     }
+}
+
+pub(crate) async fn collect_sqlite<'query>(
+    connection: &mut SqliteConnection,
+    query: Query<'query, Sqlite, SqliteArguments<'query>>,
+    max_rows: usize,
+) -> Result<QueryOutput, sqlx::Error> {
+    collect_output!(connection.fetch_many(query), max_rows, sqlite_cell_text)
 }
 
 // Unprepared statements make PostgreSQL and MySQL send every value as text, so types that
@@ -360,7 +381,7 @@ impl SqlClient {
         }
     }
 
-    async fn open_connection(&self) -> Result<SqlConnection, sqlx::Error> {
+    pub(crate) async fn open_connection(&self) -> Result<SqlConnection, sqlx::Error> {
         Ok(match &self.options {
             SqlOptions::Postgres(options) => {
                 let mut connection = options.connect().await?;
@@ -426,7 +447,18 @@ impl SqlClient {
         max_rows: usize,
     ) -> Result<QueryOutput> {
         let mut checkout = self.checkout(session).await?;
-        match checkout.connection.collect(sql, max_rows).await {
+        let outcome = checkout.connection.collect(sql, max_rows).await;
+        self.finish_run(checkout, outcome, sql).await
+    }
+
+    /// Hands the session's connection back, or closes it if `outcome` leaves it unusable.
+    pub(crate) async fn finish_run(
+        &self,
+        mut checkout: Checkout<'_>,
+        outcome: Result<QueryOutput, sqlx::Error>,
+        sql: &str,
+    ) -> Result<QueryOutput> {
+        match outcome {
             Ok(mut output) => {
                 // Only rows carry column names, so an empty result comes without them.
                 if output.columns.is_empty() && is_single_read(self.dialect(), sql) {
@@ -472,7 +504,7 @@ impl SqlClient {
         Ok(())
     }
 
-    async fn catalog_rows(&self, sql: &str) -> Result<QueryOutput> {
+    pub(crate) async fn catalog_rows(&self, sql: &str) -> Result<QueryOutput> {
         let mut connection = self.open_connection().await?;
         Ok(connection.collect(sql, MAX_CATALOG_ROWS).await?)
     }

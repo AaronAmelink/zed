@@ -11,16 +11,18 @@ mod filter;
 mod foreign_keys;
 mod mongo;
 mod object_store;
+mod parameters;
 mod row_changes;
 mod sql;
 mod statement_risk;
 mod statements;
+mod table_structure;
 
 use std::{fmt, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail};
 
-pub use cell_edit::{CellEdit, DocumentId, ensure_editable};
+pub use cell_edit::{CellEdit, DocumentId, ensure_editable, source_table};
 pub use column_details::ColumnDetails;
 pub use connection_config::{
     ConnectionColor, ConnectionConfig, ConnectionsFile, DatabaseKind, take_url_password,
@@ -29,13 +31,18 @@ pub use connection_config::{
 pub use explain::explain_statement;
 pub use export::ExportFormat;
 pub use filter::{ensure_filterable, filtered_statement};
+pub use foreign_keys::{Reference, References};
 pub use object_store::object_url;
+pub use parameters::{
+    Parameter, ParameterType, ParameterValue, ParameterizedStatement, parameterized_statement,
+};
 pub use row_changes::{
     AppliedCell, AppliedRow, DuplicableColumns, RowChange, ensure_rows_editable,
 };
 pub use sql::{QuerySession, SqlDialect};
 pub use statement_risk::{can_rerun, is_write, risky_operation};
 pub use statements::statement_at;
+pub use table_structure::{Definition, StructureRow, StructureSection, TableStructure};
 
 use mongo::MongoClient;
 use object_store::ObjectStoreClient;
@@ -232,6 +239,88 @@ impl DatabaseClient {
             Backend::Sql(client) => client.run(session, statement, max_rows).await,
             Backend::Mongo(client) => client.run(statement, max_rows).await,
             Backend::ObjectStore(_) => bail!("S3 connections can only be browsed"),
+        }
+    }
+
+    /// Like [`Self::run_with_limit`], binding the values of the statement's `:name` parameters.
+    pub async fn run_with_parameters(
+        &self,
+        session: &QuerySession,
+        statement: &str,
+        parameters: &[Parameter],
+        max_rows: usize,
+    ) -> Result<QueryOutput> {
+        match (
+            &self.backend,
+            parameterized_statement(self.kind, statement)?,
+        ) {
+            (Backend::Sql(client), Some(parameterized)) => {
+                client
+                    .run_parameterized(session, &parameterized, parameters, max_rows)
+                    .await
+            }
+            _ => self.run_with_limit(session, statement, max_rows).await,
+        }
+    }
+
+    /// The result columns that make up the primary key of the table behind a result, or none if
+    /// the result doesn't have the whole key.
+    pub async fn primary_key_columns(
+        &self,
+        session: &QuerySession,
+        statement: &str,
+        columns: &[String],
+    ) -> Result<Vec<usize>> {
+        match &self.backend {
+            Backend::Sql(client) => {
+                client
+                    .primary_key_columns(session, statement, columns)
+                    .await
+            }
+            Backend::Mongo(_) => Ok(columns
+                .iter()
+                .position(|column| column == "_id")
+                .into_iter()
+                .collect()),
+            Backend::ObjectStore(_) => bail!("S3 connections can only be browsed"),
+        }
+    }
+
+    /// The foreign keys that point at the table behind a result, with queries for the rows that
+    /// reference `row`.
+    pub async fn referencing_rows(
+        &self,
+        session: &QuerySession,
+        statement: &str,
+        columns: &[String],
+        row: &[Option<String>],
+    ) -> Result<References> {
+        match &self.backend {
+            Backend::Sql(client) => {
+                client
+                    .referencing_rows(session, statement, columns, row)
+                    .await
+            }
+            Backend::Mongo(_) => bail!("MongoDB has no foreign keys"),
+            Backend::ObjectStore(_) => bail!("S3 connections can only be browsed"),
+        }
+    }
+
+    /// How many rows reference a row, counting no further than one past the row limit.
+    pub async fn count_references(&self, reference: &Reference) -> Result<usize> {
+        match &self.backend {
+            Backend::Sql(client) => client.count_references(reference).await,
+            Backend::Mongo(_) => bail!("MongoDB has no foreign keys"),
+            Backend::ObjectStore(_) => bail!("S3 connections can only be browsed"),
+        }
+    }
+
+    /// Describes the table, view or collection at `path`.
+    pub async fn table_structure(&self, path: &[String]) -> Result<TableStructure> {
+        match &self.backend {
+            Backend::Sql(client) => client.table_structure(path).await,
+            Backend::Mongo(client) => client.table_structure(path).await,
+            Backend::ObjectStore(_) => bail!("S3 connections have no tables"),
         }
     }
 

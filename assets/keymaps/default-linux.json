@@ -1881,4 +1881,20 @@
       "q": "menu::Cancel",
     },
   },
+  {
+    "context": "DatabaseParameters > Editor",
+    "bindings": {
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious",
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
+    "context": "DatabaseTableStructure",
+    "bindings": {
+      "tab": "database::NextStructureSection",
+      "shift-tab": "database::PreviousStructureSection",
+    },
+  },
 ]

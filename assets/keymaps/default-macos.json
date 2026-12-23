@@ -1976,4 +1976,22 @@
       "q": "menu::Cancel",
     },
   },
+  {
+    "context": "DatabaseParameters > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious",
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
+    "context": "DatabaseTableStructure",
+    "use_key_equivalents": true,
+    "bindings": {
+      "tab": "database::NextStructureSection",
+      "shift-tab": "database::PreviousStructureSection",
+    },
+  },
 ]
