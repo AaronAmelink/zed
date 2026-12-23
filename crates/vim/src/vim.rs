@@ -15,6 +15,8 @@ mod mode_indicator;
 mod motion;
 mod normal;
 mod object;
+mod register_history;
+mod register_list;
 mod replace;
 mod rewrap;
 mod state;

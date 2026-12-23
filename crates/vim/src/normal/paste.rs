@@ -24,13 +24,24 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct Paste {
     #[serde(default)]
-    before: bool,
+    pub(crate) before: bool,
     #[serde(default)]
     pub(crate) preserve_clipboard: bool,
 }
 
 impl Vim {
     pub fn paste(&mut self, action: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_register(action, None, window, cx);
+    }
+
+    /// Pastes `chosen_register` if given, and otherwise the selected register.
+    pub(crate) fn paste_register(
+        &mut self,
+        action: &Paste,
+        chosen_register: Option<Register>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.record_current_action(cx);
         self.store_visual_marks(window, cx);
         let count = Vim::take_count(cx).unwrap_or(1);
@@ -50,10 +61,13 @@ impl Vim {
                 let Some(Register {
                     text,
                     clipboard_selections,
-                }) = Vim::update_globals(cx, |globals, cx| {
-                    globals.read_register(selected_register, Some(editor), cx)
-                })
-                .filter(|reg| !reg.text.is_empty())
+                }) = chosen_register
+                    .or_else(|| {
+                        Vim::update_globals(cx, |globals, cx| {
+                            globals.read_register(selected_register, Some(editor), cx)
+                        })
+                    })
+                    .filter(|reg| !reg.text.is_empty())
                 else {
                     vim.set_status_label(
                         format!("Nothing in register {}", selected_register.unwrap_or('"')),

@@ -1697,4 +1697,10 @@
       "l": "vim::ToggleMarksView",
     },
   },
+  {
+    "context": "RegisterList > Picker > Editor",
+    "bindings": {
+      "shift-enter": "menu::SecondaryConfirm",
+    },
+  },
 ]
