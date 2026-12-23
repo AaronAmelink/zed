@@ -100,7 +100,7 @@ Vim keys are in `assets/keymaps/vim.json`; other keys are in `assets/keymaps/def
 
 ### Quick prompt and task launch
 
-- Behaviour: the quick prompt sends to a running Claude Code session, or starts one in the background with the text as its prompt. `claude_code::NewSession` (`:claude new session`) always starts another session in a new tab; the user's `Claude Code` task keeps using the first.
+- Behaviour: the quick prompt sends to a running Claude Code session, or starts one in the background with the text as its prompt. `claude_code::NewSession` (`:claude new session`) always starts another session in a new tab; the user's `Claude Code` task keeps using the first, and shows it instead of restarting it while it is running.
 - Actions: `claude_code::QuickPrompt`, `claude_code::NewSession`.
 - Keys: `ctrl-alt-c` (macOS `cmd-alt-c`).
 - Files: `crates/terminal_view/src/claude_quick_prompt.rs`, `crates/terminal_view/src/claude_launch.rs`, `crates/terminal_view/src/claude_code.rs`, `crates/workspace/src/claude_code_target.rs`.

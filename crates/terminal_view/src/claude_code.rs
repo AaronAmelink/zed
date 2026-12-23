@@ -145,6 +145,10 @@ fn detect(terminal: &Terminal) -> Option<Detection> {
     claude_code_title_name(&terminal.breadcrumb_text).map(|_| Detection::TitleGlyph)
 }
 
+pub(crate) fn is_running_claude_code_task(terminal: &Terminal) -> bool {
+    detect(terminal) == Some(Detection::Task)
+}
+
 /// Prefers task-spawned terminals over ones that merely run `claude`, then the
 /// most recently focused.
 fn pick_best<T>(candidates: impl Iterator<Item = (T, Detection, u64)>) -> Option<T> {

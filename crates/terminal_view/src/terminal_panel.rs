@@ -1,7 +1,9 @@
 use std::{cmp, path::PathBuf, process::ExitStatus, sync::Arc, time::Duration};
 
 use crate::{
-    TerminalView, default_working_directory,
+    TerminalView,
+    claude_code::{is_running_claude_code_task, reveal_terminal},
+    default_working_directory,
     floating_terminal::FloatingTerminal,
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
@@ -685,6 +687,12 @@ impl TerminalPanel {
             );
         }
 
+        if !task.use_new_terminal
+            && is_running_claude_code_task(existing_terminal.read(cx).terminal.read(cx))
+        {
+            return self.reveal_running_claude_code(existing_terminal, window, cx);
+        }
+
         let (tx, rx) = oneshot::channel();
 
         self.deferred_tasks.insert(
@@ -712,6 +720,22 @@ impl TerminalPanel {
         );
 
         cx.spawn(async move |_, _| rx.await?)
+    }
+
+    /// Replacing the terminal would end the session in it.
+    fn reveal_running_claude_code(
+        &self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                reveal_terminal(workspace, &view, window, cx);
+                view.read(cx).terminal.downgrade()
+            })
+        })
     }
 
     fn spawn_in_new_terminal(

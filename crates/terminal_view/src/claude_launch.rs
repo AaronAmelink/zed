@@ -629,6 +629,41 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_the_task_shows_its_running_session(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = init_claude_workspace(cx, true).await;
+        // `cat` waits for input, so the task keeps running.
+        set_global_tasks(
+            &project,
+            json!([{ "label": "Claude Code", "command": "cat" }]),
+            cx,
+        );
+        let mut task = resolve_spawn(&workspace, window_handle, None, cx).await;
+        task.use_new_terminal = false;
+        task.allow_concurrent_runs = false;
+
+        let mut terminals = Vec::new();
+        for _ in 0..2 {
+            let spawn = window_handle
+                .update(cx, |_, window, cx| {
+                    let panel = workspace.read(cx).panel::<TerminalPanel>(cx).unwrap();
+                    panel.update(cx, |panel, cx| panel.spawn_task(&task, window, cx))
+                })
+                .unwrap();
+            terminals.push(spawn.await.unwrap().entity_id());
+        }
+
+        assert_eq!(terminals[0], terminals[1]);
+        let shown = cx.read(|cx| {
+            workspace
+                .read(cx)
+                .items_of_type::<TerminalView>(cx)
+                .map(|view| view.read(cx).terminal.entity_id())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(shown, [terminals[0]]);
+    }
+
+    #[gpui::test]
     async fn test_task_from_tasks_json(cx: &mut TestAppContext) {
         let (project, workspace, window_handle) = init_claude_workspace(cx, false).await;
         let worktree_id = add_project_worktree(&project, json!({}), cx).await;
