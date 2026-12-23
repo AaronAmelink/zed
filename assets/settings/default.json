@@ -2950,6 +2950,8 @@
     // When enabled, edit predictions are shown in Vim normal mode.
     // By default, edit predictions are only shown in insert and replace modes.
     "show_edit_predictions_in_normal_mode": false,
+    // Whether the letters of marks set with `m` are shown in the gutter.
+    "show_marks_in_gutter": true,
     // Cursor shape for each mode.
     // The shape can be one of the following: "block", "bar", "underline", "hollow".
     "cursor_shape": {

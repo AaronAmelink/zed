@@ -1691,4 +1691,10 @@
       "ctrl-l": "workspace::ActivatePaneRight",
     },
   },
+  {
+    "context": "Editor && vim_mode == waiting && vim_operator == m",
+    "bindings": {
+      "l": "vim::ToggleMarksView",
+    },
+  },
 ]

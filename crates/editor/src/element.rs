@@ -1,5 +1,8 @@
+mod gutter_labels;
 mod header;
 mod mouse;
+
+pub use gutter_labels::GutterLabel;
 
 #[cfg(test)]
 pub(crate) use header::StickyHeader;
@@ -5688,6 +5691,10 @@ impl EditorElement {
             bookmark.paint(window, cx);
         }
 
+        for gutter_label in layout.gutter_labels.iter_mut() {
+            gutter_label.paint(window, cx);
+        }
+
         for breakpoint in layout.breakpoints.iter_mut() {
             breakpoint.paint(window, cx);
         }
@@ -9918,6 +9925,18 @@ impl Element for EditorElement {
                         Vec::new()
                     };
 
+                    let (gutter_labels, labelled_rows) = self.layout_gutter_labels(
+                        &gutter,
+                        &line_numbers,
+                        |row| {
+                            (gutter_settings.runnables && run_indicator_rows.contains(&row))
+                                || (show_breakpoints && breakpoint_rows.contains_key(&row))
+                                || (show_bookmarks && bookmark_rows.contains(&row))
+                        },
+                        window,
+                        cx,
+                    );
+
                     let gutter_hover_button = self
                         .editor
                         .read(cx)
@@ -9930,6 +9949,7 @@ impl Element for EditorElement {
                         && !breakpoint_rows.contains_key(&row)
                         && !run_indicator_rows.contains(&row)
                         && !bookmark_rows.contains(&row)
+                        && !labelled_rows.contains(&row)
                         && (show_bookmarks || show_breakpoints)
                     {
                         let position = snapshot
@@ -10239,6 +10259,7 @@ impl Element for EditorElement {
                         mouse_context_menu,
                         test_indicators,
                         bookmarks,
+                        gutter_labels,
                         breakpoints,
                         diff_review_button,
                         crease_toggles,
@@ -10447,6 +10468,7 @@ pub struct EditorLayout {
     selections: Vec<(PlayerColor, Vec<SelectionLayout>)>,
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
+    gutter_labels: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,
     diff_review_button: Option<AnyElement>,
     crease_toggles: Vec<Option<AnyElement>>,

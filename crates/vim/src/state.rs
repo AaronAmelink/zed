@@ -1,4 +1,5 @@
 use crate::command::command_interceptor;
+use crate::mark_gutter::GutterMarks;
 use crate::motion::MotionKind;
 use crate::normal::repeat::Replayer;
 use crate::surrounds::SurroundsType;
@@ -22,7 +23,7 @@ use language::{Buffer, BufferEvent, BufferId, Chunk, LanguageAwareStyling, Point
 
 use multi_buffer::MultiBufferRow;
 use picker::{Picker, PickerDelegate};
-use project::{Project, ProjectItem, ProjectPath};
+use project::{Project, ProjectItem};
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore};
 use std::borrow::BorrowMut;
@@ -36,7 +37,6 @@ use ui::{
     StyledTypography, Window, h_flex, rems,
 };
 use util::ResultExt;
-use util::rel_path::RelPath;
 use workspace::searchable::Direction;
 use workspace::{MultiWorkspace, Workspace, WorkspaceDb, WorkspaceId};
 
@@ -309,6 +309,7 @@ pub struct MarksState {
 
     serialized_marks: HashMap<Arc<Path>, HashMap<String, Vec<Point>>>,
     global_marks: HashMap<String, MarkLocation>,
+    pub(crate) gutter_marks: GutterMarks,
 
     _subscription: Subscription,
 }
@@ -342,6 +343,7 @@ impl MarksState {
                 watched_buffers: HashMap::default(),
                 serialized_marks: HashMap::default(),
                 global_marks: HashMap::default(),
+                gutter_marks: GutterMarks::default(),
                 _subscription: subscription,
             };
 
@@ -383,7 +385,7 @@ impl MarksState {
         .detach();
     }
 
-    fn loaded(
+    pub(crate) fn loaded(
         &mut self,
         marks: Vec<SerializedMark>,
         global_mark_paths: Vec<(String, Arc<Path>)>,
@@ -394,33 +396,25 @@ impl MarksState {
         };
 
         for mark in marks {
+            // A global mark already known here was set while the database was being read.
+            if self.global_marks.contains_key(&mark.name) {
+                continue;
+            }
             self.serialized_marks
                 .entry(mark.path)
                 .or_default()
-                .insert(mark.name, mark.points);
+                .entry(mark.name)
+                .or_insert(mark.points);
         }
 
         for (name, path) in global_mark_paths {
             self.global_marks
-                .insert(name, MarkLocation::Path(path.clone()));
+                .entry(name)
+                .or_insert(MarkLocation::Path(path));
+        }
 
-            let project_path = project
-                .read(cx)
-                .worktrees(cx)
-                .filter_map(|worktree| {
-                    let relative = path.strip_prefix(worktree.read(cx).abs_path()).ok()?;
-                    let path = RelPath::new(relative, worktree.read(cx).path_style()).log_err()?;
-                    Some(ProjectPath {
-                        worktree_id: worktree.read(cx).id(),
-                        path: path.into_arc(),
-                    })
-                })
-                .next();
-            if let Some(buffer) = project_path
-                .and_then(|project_path| project.read(cx).get_open_buffer(&project_path, cx))
-            {
-                self.on_buffer_loaded(&buffer, cx)
-            }
+        for buffer in project.read(cx).opened_buffers(cx) {
+            self.on_buffer_loaded(&buffer, cx);
         }
     }
 
@@ -440,19 +434,25 @@ impl MarksState {
             return;
         };
 
-        let mut loaded_marks = HashMap::default();
         let buffer = buffer_handle.read(cx);
+        let buffer_id = buffer.remote_id();
+        let buffer_marks = self.buffer_marks.entry(buffer_id).or_default();
         for (name, points) in serialized_marks.iter() {
-            loaded_marks.insert(
-                name.clone(),
+            buffer_marks.entry(name.clone()).or_insert_with(|| {
                 points
                     .iter()
-                    .map(|point| buffer.anchor_before(buffer.clip_point(*point, Bias::Left)))
-                    .collect(),
-            );
+                    .map(|point| buffer.anchor_after(buffer.clip_point(*point, Bias::Left)))
+                    .collect()
+            });
         }
-        self.buffer_marks.insert(buffer.remote_id(), loaded_marks);
-        self.watch_buffer(MarkLocation::Path(abs_path), buffer_handle, cx)
+        self.gutter_marks.remove_buffer(buffer_id);
+        for (name, anchors) in buffer_marks.iter() {
+            self.gutter_marks.set(name, buffer, anchors);
+        }
+        cx.refresh_windows();
+        if !self.watched_buffers.contains_key(&buffer_id) {
+            self.watch_buffer(MarkLocation::Path(abs_path), buffer_handle, cx)
+        }
     }
 
     fn serialize_buffer_marks(
@@ -606,6 +606,7 @@ impl MarksState {
         let on_release = cx.observe_release(buffer_handle, |this, buffer, _| {
             this.watched_buffers.remove(&buffer.remote_id());
             this.buffer_marks.remove(&buffer.remote_id());
+            this.gutter_marks.remove_buffer(buffer.remote_id());
         });
 
         self.watched_buffers.insert(
@@ -630,6 +631,17 @@ impl MarksState {
         }
 
         let Some(abs_path) = abs_path else {
+            if let Some(buffer) = &buffer {
+                let text_anchors = anchors
+                    .iter()
+                    .filter_map(|anchor| {
+                        Some(multibuffer_snapshot.anchor_to_buffer_anchor(*anchor)?.0)
+                    })
+                    .collect::<Vec<_>>();
+                if self.gutter_marks.set(&name, buffer.read(cx), &text_anchors) {
+                    cx.refresh_windows();
+                }
+            }
             self.multibuffer_marks
                 .entry(multibuffer.entity_id())
                 .or_default()
@@ -658,6 +670,14 @@ impl MarksState {
                 .filter_map(|anchor| Some(multibuffer_snapshot.anchor_to_buffer_anchor(anchor)?.0))
                 .collect(),
         );
+        if let Some(anchors) = self
+            .buffer_marks
+            .get(&buffer_id)
+            .and_then(|marks| marks.get(&name))
+            && self.gutter_marks.set(&name, buffer.read(cx), anchors)
+        {
+            cx.refresh_windows();
+        }
         if !self.watched_buffers.contains_key(&buffer_id) {
             self.watch_buffer(MarkLocation::Path(abs_path.clone()), &buffer, cx)
         }
@@ -711,6 +731,18 @@ impl MarksState {
         multi_buffer: &Entity<MultiBuffer>,
         cx: &mut Context<Self>,
     ) {
+        let removed_from_gutter = if self.global_marks.contains_key(&mark_name) {
+            self.gutter_marks.remove_everywhere(&mark_name)
+        } else {
+            multi_buffer.read(cx).as_singleton().is_some_and(|buffer| {
+                self.gutter_marks
+                    .remove(&mark_name, buffer.read(cx).remote_id())
+            })
+        };
+        if removed_from_gutter {
+            cx.refresh_windows();
+        }
+
         let path = if let Some(target) = self.global_marks.get(&mark_name) {
             let name = mark_name.clone();
             if let Some(workspace_id) = self.workspace_id(cx) {
@@ -1853,10 +1885,10 @@ impl Domain for VimDb {
 
 db::static_connection!(VimDb, [WorkspaceDb]);
 
-struct SerializedMark {
-    path: Arc<Path>,
-    name: String,
-    points: Vec<Point>,
+pub(crate) struct SerializedMark {
+    pub(crate) path: Arc<Path>,
+    pub(crate) name: String,
+    pub(crate) points: Vec<Point>,
 }
 
 impl VimDb {

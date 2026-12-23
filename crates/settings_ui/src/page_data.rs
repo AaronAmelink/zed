@@ -3105,7 +3105,7 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
-    fn vim_settings_section() -> [SettingsPageItem; 14] {
+    fn vim_settings_section() -> [SettingsPageItem; 15] {
         [
             SettingsPageItem::SectionHeader("Vim"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -3257,6 +3257,25 @@ fn editor_page() -> SettingsPage {
                             .vim
                             .get_or_insert_default()
                             .show_edit_predictions_in_normal_mode = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Marks in Gutter",
+                description: "Whether the letters of marks set with `m` are shown in the gutter.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("vim.show_marks_in_gutter"),
+                    pick: |settings_content| {
+                        settings_content.vim.as_ref()?.show_marks_in_gutter.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .show_marks_in_gutter = value;
                     },
                 }),
                 metadata: None,

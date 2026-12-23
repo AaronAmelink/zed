@@ -1298,6 +1298,10 @@ pub struct VimSettingsContent {
     /// When enabled, edit predictions are shown in Vim normal mode.
     /// By default, edit predictions are only shown in insert and replace modes.
     pub show_edit_predictions_in_normal_mode: Option<bool>,
+    /// Whether the letters of marks set with `m` are shown in the gutter.
+    ///
+    /// Default: true
+    pub show_marks_in_gutter: Option<bool>,
 }
 
 #[derive(

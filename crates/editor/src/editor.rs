@@ -107,6 +107,7 @@ pub use editor_settings::{
     ScrollBeyondLastLine, ScrollbarAxes, SearchSettings, ShowMinimap,
     ui_scrollbar_settings_from_raw,
 };
+pub use element::GutterLabel;
 pub use element::{
     CursorLayout, EditorElement, HighlightedRange, HighlightedRangeLine, PointForPosition,
     file_status_label_color, render_breadcrumb_text,
@@ -792,6 +793,17 @@ pub trait Addon: 'static {
 
     fn override_status_for_buffer_id(&self, _: BufferId, _: &App) -> Option<FileStatus> {
         None
+    }
+
+    /// Called on every frame, so the cost must not grow with the size of the buffer.
+    fn gutter_labels(
+        &self,
+        _: &Editor,
+        _: &EditorSnapshot,
+        _: Range<DisplayRow>,
+        _: &App,
+    ) -> Vec<GutterLabel> {
+        Vec::new()
     }
 
     fn to_any(&self) -> &dyn std::any::Any;

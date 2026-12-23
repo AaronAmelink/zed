@@ -10,6 +10,7 @@ mod flash;
 mod helix;
 mod indent;
 mod insert;
+mod mark_gutter;
 mod mode_indicator;
 mod motion;
 mod normal;
@@ -24,10 +25,10 @@ mod visual;
 use crate::normal::paste::Paste as VimPaste;
 use collections::HashMap;
 use editor::{
-    Anchor, Bias, Editor, EditorEvent, EditorSettings, MultiBufferOffset, NavigationOverlayKey,
-    NavigationTargetOverlay, SelectionEffects,
+    Anchor, Bias, Editor, EditorEvent, EditorSettings, EditorSnapshot, GutterLabel,
+    MultiBufferOffset, NavigationOverlayKey, NavigationTargetOverlay, SelectionEffects,
     actions::Paste,
-    display_map::ToDisplayPoint,
+    display_map::{DisplayRow, ToDisplayPoint},
     movement::{self, FindRange},
 };
 use gpui::{
@@ -505,6 +506,16 @@ impl editor::Addon for VimAddon {
         self.entity.read(cx).extend_key_context(key_context, cx)
     }
 
+    fn gutter_labels(
+        &self,
+        editor: &Editor,
+        snapshot: &EditorSnapshot,
+        rows: Range<DisplayRow>,
+        cx: &App,
+    ) -> Vec<GutterLabel> {
+        mark_gutter::gutter_labels(editor, snapshot, rows, cx)
+    }
+
     fn to_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -880,6 +891,14 @@ impl Vim {
 
             Vim::action(editor, cx, |vim, _: &PushRegister, window, cx| {
                 vim.push_operator(Operator::Register, window, cx)
+            });
+
+            Vim::action(editor, cx, |vim, _: &ToggleMarksView, window, cx| {
+                // `m l` opens the list, which would otherwise leave `m` waiting for its letter.
+                if vim.active_operator() == Some(Operator::Mark) {
+                    vim.clear_operator(window, cx);
+                }
+                cx.propagate();
             });
 
             Vim::action(editor, cx, |vim, _: &PushRecordRegister, window, cx| {
@@ -1514,8 +1533,9 @@ impl Vim {
                     mode = "waiting".to_string();
                 }
                 // Exposed so the keymap can route backspace to the flash
-                // pattern instead of the editor's own Backspace.
-                if matches!(active_operator, Operator::Flash { .. }) {
+                // pattern instead of the editor's own Backspace, and `m l` to
+                // the marks list.
+                if matches!(active_operator, Operator::Flash { .. } | Operator::Mark) {
                     operator_id = active_operator.id();
                 }
             } else if matches!(
@@ -2370,6 +2390,7 @@ struct VimSettings {
     pub highlight_on_yank_duration: u64,
     pub cursor_shape: CursorShapeSettings,
     pub show_edit_predictions_in_normal_mode: bool,
+    pub show_marks_in_gutter: bool,
 }
 
 /// Cursor shape configuration for insert mode.
@@ -2458,6 +2479,7 @@ impl Settings for VimSettings {
             highlight_on_yank_duration: vim.highlight_on_yank_duration.unwrap(),
             cursor_shape: vim.cursor_shape.unwrap().into(),
             show_edit_predictions_in_normal_mode: vim.show_edit_predictions_in_normal_mode.unwrap(),
+            show_marks_in_gutter: vim.show_marks_in_gutter.unwrap(),
         }
     }
 }
