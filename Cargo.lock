@@ -4781,6 +4781,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-s3",
  "csv",
  "futures 0.3.34",
@@ -24093,6 +24094,7 @@ dependencies = [
  "paths",
  "release_channel",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

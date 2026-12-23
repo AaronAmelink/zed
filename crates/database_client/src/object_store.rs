@@ -1,8 +1,11 @@
+use std::fmt;
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use aws_config::{BehaviorVersion, Region};
+use aws_credential_types::Credentials;
 use aws_sdk_s3::{Client, error::ProvideErrorMetadata};
 
-use crate::{ConnectionConfig, ExplorerNode, NodeKind, ObjectPreview};
+use crate::{ConnectError, ConnectionConfig, ExplorerNode, NodeKind, ObjectPreview};
 
 const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 const FALLBACK_REGION: &str = "us-east-1";
@@ -39,21 +42,84 @@ impl BucketRoot {
     }
 }
 
+/// An error that the server answered with.
+#[derive(Debug)]
+struct ServiceError {
+    code: String,
+    message: Option<String>,
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.message {
+            Some(message) => write!(formatter, "{message} ({})", self.code),
+            None => formatter.write_str(&self.code),
+        }
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+fn connect_error(error: anyhow::Error) -> ConnectError {
+    let are_credentials_rejected = error.downcast_ref::<ServiceError>().is_some_and(|error| {
+        matches!(
+            error.code.as_str(),
+            "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "InvalidToken" | "ExpiredToken"
+        )
+    });
+    if are_credentials_rejected {
+        ConnectError::Authentication(error)
+    } else {
+        ConnectError::Other(error)
+    }
+}
+
+/// The credentials to use instead of the default AWS chain, if the connection has an access key.
+fn static_credentials(
+    config: &ConnectionConfig,
+    secret_access_key: Option<String>,
+) -> Result<Option<Credentials>, ConnectError> {
+    let Some(access_key_id) = &config.access_key_id else {
+        return Ok(None);
+    };
+    let secret_access_key = secret_access_key
+        .filter(|secret| !secret.is_empty())
+        .ok_or_else(|| {
+            ConnectError::Authentication(anyhow!("this connection needs its secret access key"))
+        })?;
+    Ok(Some(Credentials::new(
+        access_key_id,
+        secret_access_key,
+        None,
+        None,
+        "databases.json",
+    )))
+}
+
 fn service_error<E>(error: E) -> anyhow::Error
 where
     E: std::error::Error + ProvideErrorMetadata + Send + Sync + 'static,
 {
-    match (error.code(), error.message()) {
-        (Some(code), Some(message)) => anyhow!("{message} ({code})"),
-        (Some(code), None) => anyhow!("{code}"),
+    match error.code() {
+        Some(code) => anyhow::Error::new(ServiceError {
+            code: code.to_string(),
+            message: error.message().map(str::to_string),
+        }),
         // The request never got a response, so the reason is in the sources of the error.
-        _ => error.into(),
+        None => error.into(),
     }
 }
 
 impl ObjectStoreClient {
-    pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
+    pub async fn connect(
+        config: &ConnectionConfig,
+        secret_access_key: Option<String>,
+    ) -> Result<Self, ConnectError> {
+        let credentials = static_credentials(config, secret_access_key)?;
         let mut loader = aws_config::defaults(BehaviorVersion::latest());
+        if let Some(credentials) = credentials {
+            loader = loader.credentials_provider(credentials);
+        }
         if let Some(profile) = &config.profile {
             loader = loader.profile_name(profile);
         }
@@ -75,9 +141,10 @@ impl ObjectStoreClient {
             root: BucketRoot::parse(&config.url),
         };
         match &client.root {
-            Some(root) => client.children(std::slice::from_ref(&root.bucket)).await?,
-            None => client.children(&[]).await?,
-        };
+            Some(root) => client.children(std::slice::from_ref(&root.bucket)).await,
+            None => client.children(&[]).await,
+        }
+        .map_err(connect_error)?;
         Ok(client)
     }
 
@@ -219,6 +286,70 @@ mod tests {
                 prefix: "app/2026/".into()
             })
         );
+    }
+
+    #[test]
+    fn test_rejected_credentials_are_authentication_errors() {
+        let error = |code: &str| {
+            connect_error(anyhow::Error::new(ServiceError {
+                code: code.into(),
+                message: Some("refused".into()),
+            }))
+        };
+        for code in [
+            "InvalidAccessKeyId",
+            "SignatureDoesNotMatch",
+            "InvalidToken",
+            "ExpiredToken",
+        ] {
+            assert!(
+                matches!(error(code), ConnectError::Authentication(_)),
+                "{code}"
+            );
+        }
+        for code in ["AccessDenied", "NoSuchBucket"] {
+            assert!(matches!(error(code), ConnectError::Other(_)), "{code}");
+        }
+        assert_eq!(error("AccessDenied").to_string(), "refused (AccessDenied)");
+        assert!(matches!(
+            connect_error(anyhow!("InvalidAccessKeyId")),
+            ConnectError::Other(_)
+        ));
+    }
+
+    #[test]
+    fn test_access_key_needs_its_secret() {
+        let file = crate::ConnectionsFile::parse(
+            r#"{ "connections": [
+                { "name": "a", "url": "s3://bucket", "access_key_id": "AKIAEXAMPLE" },
+                { "name": "b", "url": "s3://bucket" }
+            ] }"#,
+        )
+        .unwrap();
+        let [with_key, without_key] = file.connections.as_slice() else {
+            panic!("expected two connections");
+        };
+        for secret in [None, Some(String::new())] {
+            let Err(ConnectError::Authentication(error)) = static_credentials(with_key, secret)
+            else {
+                panic!("the missing secret should be an authentication error");
+            };
+            assert_eq!(
+                error.to_string(),
+                "this connection needs its secret access key"
+            );
+        }
+        let credentials = static_credentials(with_key, Some("secret".into()))
+            .ok()
+            .flatten()
+            .expect("there should be static credentials");
+        assert_eq!(credentials.access_key_id(), "AKIAEXAMPLE");
+        assert_eq!(credentials.secret_access_key(), "secret");
+        assert!(!format!("{credentials:?}").contains("\"secret\""));
+        assert!(matches!(
+            static_credentials(without_key, Some("secret".into())),
+            Ok(None)
+        ));
     }
 
     #[test]

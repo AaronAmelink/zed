@@ -10,7 +10,7 @@ use workspace::{ModalView, Workspace};
 
 pub struct PasswordPrompt {
     editor: Entity<Editor>,
-    title: SharedString,
+    pub(crate) title: SharedString,
     previous_error: Option<SharedString>,
     sender: Option<oneshot::Sender<String>>,
 }

@@ -27,7 +27,8 @@ pub const INITIAL_CONNECTIONS: &str = r#"// Database connections.
 //
 // Leave passwords out of the urls: you're asked once, and the password is kept in the
 // system keychain. S3 uses your AWS credentials, with optional "profile", "region" and
-// "endpoint" fields.
+// "endpoint" fields, or the access key named by "access_key_id", whose secret access key
+// is also asked for once and kept in the system keychain.
 //
 // Connections are read-only unless they set "read_only": false. "confirm_writes": true
 // asks before running writes, and "color" can be red, orange, yellow, green, blue or purple.
@@ -46,10 +47,11 @@ pub const INITIAL_CONNECTIONS: &str = r#"// Database connections.
 }
 "#;
 
-const FIELDS: [&str; 8] = [
+const FIELDS: [&str; 9] = [
     "name",
     "url",
     "read_only",
+    "access_key_id",
     "region",
     "endpoint",
     "profile",
@@ -479,6 +481,7 @@ mod tests {
             region: None,
             endpoint: None,
             profile: None,
+            access_key_id: None,
             color: None,
             confirm_writes: false,
         }

@@ -784,6 +784,7 @@ pub(crate) mod tests {
             region: None,
             endpoint: None,
             profile: None,
+            access_key_id: None,
             color: None,
             confirm_writes: false,
         };

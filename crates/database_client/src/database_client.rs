@@ -159,7 +159,8 @@ enum Backend {
 impl DatabaseClient {
     /// Connects and checks that the server accepts the credentials.
     ///
-    /// Relative SQLite paths are resolved against `base_directory`.
+    /// For S3, `password` is the secret access key. Relative SQLite paths are resolved against
+    /// `base_directory`.
     pub async fn connect(
         config: ConnectionConfig,
         password: Option<String>,
@@ -175,7 +176,7 @@ impl DatabaseClient {
                     Backend::Mongo(MongoClient::connect(&config, password).await?)
                 }
                 DatabaseKind::S3 => {
-                    Backend::ObjectStore(ObjectStoreClient::connect(&config).await?)
+                    Backend::ObjectStore(ObjectStoreClient::connect(&config, password).await?)
                 }
             })
         };

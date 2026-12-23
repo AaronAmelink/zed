@@ -26,8 +26,10 @@ use crate::{
     TestConnection,
     connection_store::{
         Connection, ConnectionId, ConnectionStore, connection_color, credentials_url,
+        saved_password,
     },
     connections_file::is_name_taken,
+    credentials::credentials,
     error_message,
 };
 
@@ -43,10 +45,12 @@ const KINDS: [DatabaseKind; 5] = [
 const KIND_TAB_INDEX: isize = 1;
 const NAME_TAB_INDEX: isize = 10;
 const URL_TAB_INDEX: isize = 11;
-const PASSWORD_TAB_INDEX: isize = 12;
-const REGION_TAB_INDEX: isize = 13;
-const ENDPOINT_TAB_INDEX: isize = 14;
-const PROFILE_TAB_INDEX: isize = 15;
+const ACCESS_KEY_ID_TAB_INDEX: isize = 12;
+// Only one of the two secret fields is shown at a time.
+const PASSWORD_TAB_INDEX: isize = 13;
+const REGION_TAB_INDEX: isize = 14;
+const ENDPOINT_TAB_INDEX: isize = 15;
+const PROFILE_TAB_INDEX: isize = 16;
 const SCOPE_TAB_INDEX: isize = 20;
 const COLOR_TAB_INDEX: isize = 30;
 const READ_ONLY_TAB_INDEX: isize = 40;
@@ -57,6 +61,7 @@ const CANCEL_TAB_INDEX: isize = 52;
 const SAVE_TAB_INDEX: isize = 53;
 
 const KEEP_PASSWORD_PLACEHOLDER: &str = "Leave empty to keep the saved password";
+const KEEP_SECRET_PLACEHOLDER: &str = "Leave empty to keep the saved secret";
 const NEW_PASSWORD_PLACEHOLDER: &str = "Stored in the system keychain";
 
 fn example_url(kind: DatabaseKind) -> &'static str {
@@ -80,6 +85,7 @@ fn uses_password(kind: DatabaseKind) -> bool {
 enum Field {
     Name,
     Url,
+    AccessKeyId,
     Password,
 }
 
@@ -111,6 +117,8 @@ pub struct ConnectionForm {
     name: Entity<InputField>,
     url: Entity<InputField>,
     password: Entity<InputField>,
+    access_key_id: Entity<InputField>,
+    secret_access_key: Entity<InputField>,
     region: Entity<InputField>,
     endpoint: Entity<InputField>,
     profile: Entity<InputField>,
@@ -121,6 +129,8 @@ pub struct ConnectionForm {
     original_url: Option<String>,
     /// A password that the url of the edited connection contains in the file.
     original_url_password: Option<String>,
+    /// The keychain entry of the edited connection, if it has an S3 access key.
+    original_secret_entry: Option<String>,
     error: Option<FormError>,
     test: Option<TestState>,
     save_task: Option<Task<()>>,
@@ -167,12 +177,17 @@ impl ConnectionForm {
         let region = input("Region", "us-east-1", REGION_TAB_INDEX);
         let endpoint = input("Endpoint", "http://localhost:9000", ENDPOINT_TAB_INDEX);
         let profile = input("Profile", "default", PROFILE_TAB_INDEX);
-        let password = cx.new(|cx| {
-            InputField::new(window, cx, NEW_PASSWORD_PLACEHOLDER)
-                .label("Password")
-                .tab_index(PASSWORD_TAB_INDEX)
-                .masked(true)
-        });
+        let access_key_id = input("Access key ID", "AKIA…", ACCESS_KEY_ID_TAB_INDEX);
+        let mut secret_input = |label: &'static str| {
+            cx.new(|cx| {
+                InputField::new(window, cx, NEW_PASSWORD_PLACEHOLDER)
+                    .label(label)
+                    .tab_index(PASSWORD_TAB_INDEX)
+                    .masked(true)
+            })
+        };
+        let password = secret_input("Password");
+        let secret_access_key = secret_input("Secret access key");
 
         let mut form = Self {
             store,
@@ -183,6 +198,8 @@ impl ConnectionForm {
             name,
             url,
             password,
+            access_key_id,
+            secret_access_key,
             region,
             endpoint,
             profile,
@@ -191,6 +208,7 @@ impl ConnectionForm {
             confirm_writes: false,
             original_url: None,
             original_url_password: None,
+            original_secret_entry: None,
             error: None,
             test: None,
             save_task: None,
@@ -216,7 +234,7 @@ impl ConnectionForm {
                 )
             })
             .collect();
-        form.update_password_placeholder(window, cx);
+        form.update_secret_placeholders(window, cx);
         form
     }
 
@@ -230,6 +248,8 @@ impl ConnectionForm {
         self.color = config.color;
         self.read_only = config.read_only;
         self.confirm_writes = config.confirm_writes;
+        self.original_secret_entry = (self.kind == DatabaseKind::S3 && config.accepts_password())
+            .then(|| credentials_url(&config));
 
         // A url that can't be taken apart is not shown, since it may contain a password.
         let url = match take_url_password(&config.url) {
@@ -249,6 +269,10 @@ impl ConnectionForm {
         for (input, text) in [
             (&self.name, config.name),
             (&self.url, url),
+            (
+                &self.access_key_id,
+                config.access_key_id.unwrap_or_default(),
+            ),
             (&self.region, config.region.unwrap_or_default()),
             (&self.endpoint, config.endpoint.unwrap_or_default()),
             (&self.profile, config.profile.unwrap_or_default()),
@@ -262,7 +286,9 @@ impl ConnectionForm {
         [
             &self.name,
             &self.url,
+            &self.access_key_id,
             &self.password,
+            &self.secret_access_key,
             &self.region,
             &self.endpoint,
             &self.profile,
@@ -274,6 +300,7 @@ impl ConnectionForm {
         match field {
             Field::Name => &self.name,
             Field::Url => &self.url,
+            Field::AccessKeyId => &self.access_key_id,
             Field::Password => &self.password,
         }
     }
@@ -291,7 +318,7 @@ impl ConnectionForm {
         if let Some(kind) = DatabaseKind::from_url(Self::text(&self.url, cx).trim()) {
             self.kind = kind;
         }
-        self.update_password_placeholder(window, cx);
+        self.update_secret_placeholders(window, cx);
         self.settings_changed(cx);
     }
 
@@ -299,13 +326,21 @@ impl ConnectionForm {
     fn settings_changed(&mut self, cx: &mut Context<Self>) {
         self.test = None;
         self.error = None;
-        for input in [&self.name, &self.url, &self.password] {
+        for input in [&self.name, &self.url, &self.access_key_id, &self.password] {
             input.update(cx, |input, cx| input.set_error(None::<SharedString>, cx));
         }
         cx.notify();
     }
 
-    fn update_password_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether the fields still lead to the keychain entry that holds the saved secret.
+    fn keeps_saved_secret(&self, cx: &App) -> bool {
+        self.original_secret_entry.as_ref().is_some_and(|entry| {
+            self.settings(cx)
+                .is_ok_and(|settings| credentials_url(&settings.config) == *entry)
+        })
+    }
+
+    fn update_secret_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
         let keeps_password = self
             .original_url
             .as_ref()
@@ -315,11 +350,21 @@ impl ConnectionForm {
         } else {
             NEW_PASSWORD_PLACEHOLDER
         };
-        self.password
-            .read(cx)
-            .editor()
-            .clone()
-            .set_placeholder_text(placeholder, window, cx);
+        let secret_placeholder = if self.keeps_saved_secret(cx) {
+            KEEP_SECRET_PLACEHOLDER
+        } else {
+            NEW_PASSWORD_PLACEHOLDER
+        };
+        for (input, placeholder) in [
+            (&self.password, placeholder),
+            (&self.secret_access_key, secret_placeholder),
+        ] {
+            input
+                .read(cx)
+                .editor()
+                .clone()
+                .set_placeholder_text(placeholder, window, cx);
+        }
     }
 
     fn choose_kind(&mut self, kind: DatabaseKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -357,6 +402,7 @@ impl ConnectionForm {
         let config = ConnectionConfig {
             name: Self::text(&self.name, cx).trim().to_string(),
             read_only: self.read_only,
+            access_key_id: optional(&self.access_key_id),
             region: optional(&self.region),
             endpoint: optional(&self.endpoint),
             profile: optional(&self.profile),
@@ -366,7 +412,19 @@ impl ConnectionForm {
         };
 
         let mut password = None;
-        if uses_password(self.kind) {
+        if self.kind == DatabaseKind::S3 {
+            password = Some(Self::text(&self.secret_access_key, cx).trim().to_string())
+                .filter(|secret| !secret.is_empty());
+            if password.is_some() && config.access_key_id.is_none() {
+                return Err((
+                    Field::AccessKeyId,
+                    "Enter the access key ID that belongs to this secret".into(),
+                ));
+            }
+            if let Some(problem) = config.access_key_problem() {
+                return Err((Field::AccessKeyId, problem.into()));
+            }
+        } else if uses_password(self.kind) {
             let typed = Some(Self::text(&self.password, cx)).filter(|text| !text.is_empty());
             let is_original_url = self.original_url.as_ref() == Some(&config.url);
             password = typed.or(url_password).or_else(|| {
@@ -391,16 +449,11 @@ impl ConnectionForm {
             Err((field, message)) => return self.show_error(Some(field), message, cx),
         };
         let base_directory = self.target_project().map(Arc::<Path>::from);
-        let credentials = zed_credentials_provider::global(cx);
+        let credentials = credentials(cx);
         let task = cx.spawn(async move |this, cx| {
             let mut password = password;
-            if password.is_none() && config.accepts_password() {
-                password = credentials
-                    .read_credentials(&credentials_url(&config.url), cx)
-                    .await
-                    .log_err()
-                    .flatten()
-                    .and_then(|(_, password)| String::from_utf8(password).ok());
+            if password.is_none() {
+                password = saved_password(credentials.as_ref(), &config, cx).await;
             }
             let started_at = Instant::now();
             // The client is dropped on Tokio, where its connections were opened.
@@ -734,6 +787,10 @@ impl Render for ConnectionForm {
                     )
                     .child(self.name.clone())
                     .child(self.url.clone())
+                    .when(self.kind == DatabaseKind::S3, |this| {
+                        this.child(self.access_key_id.clone())
+                            .child(self.secret_access_key.clone())
+                    })
                     .when(uses_password(self.kind), |this| {
                         this.child(self.password.clone())
                     })
@@ -741,6 +798,14 @@ impl Render for ConnectionForm {
                         this.child(self.region.clone())
                             .child(self.endpoint.clone())
                             .child(self.profile.clone())
+                            .child(
+                                Label::new(
+                                    "Leave the keys empty to use an AWS profile or the default \
+                                     AWS credentials.",
+                                )
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                            )
                     })
                     .child(self.render_scope(cx))
                     .child(self.render_colors(cx))
@@ -774,15 +839,53 @@ impl Render for ConnectionForm {
 mod tests {
     use super::*;
     use crate::{AddConnection, database_panel::DatabasePanel};
-    use credentials_provider::test_support::FakeCredentialsProvider;
+    use credentials_provider::{CredentialsProvider, test_support::FakeCredentialsProvider};
     use database_client::ConnectionsFile;
     use fs::Fs as _;
-    use gpui::{KeyUpEvent, Keystroke, TestAppContext, UpdateGlobal as _, VisualTestContext};
+    use gpui::{
+        AsyncApp, KeyUpEvent, Keystroke, TestAppContext, UpdateGlobal as _, VisualTestContext,
+    };
     use project::{FakeFs, Project};
     use serde_json::json;
+    use std::{future::Future, pin::Pin};
     use util::path;
     use workspace::{AppState, MultiWorkspace};
-    use zed_credentials_provider::ZedCredentialsProvider;
+
+    use crate::{
+        DatabaseCredentialsProvider, connection_store::save_password,
+        password_prompt::PasswordPrompt,
+    };
+
+    /// A keychain that can't be written to.
+    struct UnavailableKeychain;
+
+    impl CredentialsProvider for UnavailableKeychain {
+        fn read_credentials<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a AsyncApp,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<(String, Vec<u8>)>>> + 'a>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write_credentials<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a [u8],
+            _: &'a AsyncApp,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>> {
+            Box::pin(async { Err(anyhow::anyhow!("keyring unavailable")) })
+        }
+
+        fn delete_credentials<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a AsyncApp,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
 
     struct FormTest<'a> {
         workspace: Entity<Workspace>,
@@ -828,6 +931,22 @@ mod tests {
             self.cx.run_until_parked();
         }
 
+        fn edit(&mut self, name: &str) -> Entity<ConnectionForm> {
+            let id = ConnectionId {
+                project: Some(PathBuf::from(path!("/code/shop"))),
+                name: name.to_string().into(),
+            };
+            let store = self
+                .panel
+                .read_with(self.cx, |panel, _| panel.store().clone());
+            let connection = store.read_with(self.cx, |store, _| store.connection(&id).cloned());
+            assert!(connection.is_some(), "there is no connection {name:?}");
+            self.workspace.update_in(self.cx, |workspace, window, cx| {
+                ConnectionForm::open(store, connection, workspace, window, cx);
+            });
+            self.open_form()
+        }
+
         fn save(&mut self) {
             let form = self.open_form();
             form.update(self.cx, |form, cx| form.save(cx));
@@ -850,8 +969,12 @@ mod tests {
         }
 
         fn password(&self, url: &str) -> Option<String> {
+            self.secret(&format!("zed-database:{url}"))
+        }
+
+        fn secret(&self, entry: &str) -> Option<String> {
             let state = self.credentials.state.lock();
-            let password = state.keys.get(&credentials_url(url))?;
+            let password = state.keys.get(entry)?;
             String::from_utf8(password.clone()).ok()
         }
 
@@ -877,8 +1000,8 @@ mod tests {
             AppState::test(cx);
             editor::init(cx);
             gpui_tokio::init(cx);
+            cx.set_global(DatabaseCredentialsProvider(credentials.clone()));
             crate::init(cx);
-            cx.set_global(ZedCredentialsProvider(credentials.clone()));
         });
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(path!("/code/shop"), json!({})).await;
@@ -976,12 +1099,14 @@ mod tests {
         assert_eq!(file.connections[0].name, "store");
         assert_eq!(file.connections[0].color, Some(ConnectionColor::Red));
         assert!(file.connections[0].confirm_writes);
-        // The password may belong to another server, so it stays with the old url.
+        // The password may belong to another server, so it doesn't follow the url, and the
+        // old url that nothing uses any more loses it.
         assert_eq!(test.password("postgres://me@elsewhere/shop"), None);
+        assert_eq!(test.password("postgres://me@localhost/shop"), None);
 
         // Removing needs a confirmation, and also forgets the password.
         test.credentials.state.lock().keys.insert(
-            credentials_url("postgres://me@elsewhere/shop"),
+            "zed-database:postgres://me@elsewhere/shop".into(),
             b"other".to_vec(),
         );
         test.cx.simulate_keystrokes("escape");
@@ -1070,6 +1195,233 @@ mod tests {
                 .is_file(&paths::config_dir().join("databases.json"))
                 .await
         );
+    }
+
+    const SECRET: &str = "very/Secret+key";
+    const ENTRY: &str = "zed-database:s3://AKIAFIRST@http://localhost:9000";
+
+    fn placeholder_is_keep(test: &mut FormTest) -> bool {
+        let form = test.open_form();
+        form.read_with(test.cx, |form, cx| form.keeps_saved_secret(cx))
+    }
+
+    #[gpui::test]
+    async fn test_stores_s3_access_keys(cx: &mut TestAppContext) {
+        let mut test = setup(cx).await;
+
+        for name in ["one", "two"] {
+            test.add();
+            test.type_into(|form| &form.name, name);
+            test.type_into(|form| &form.url, "s3://bucket");
+            test.type_into(|form| &form.access_key_id, " AKIAFIRST ");
+            test.type_into(|form| &form.secret_access_key, &format!("  {SECRET} "));
+            test.type_into(|form| &form.endpoint, "http://localhost:9000/");
+            assert!(!placeholder_is_keep(&mut test));
+            test.save();
+            assert!(test.form().is_none());
+        }
+        let text = test.file_text().await;
+        assert!(!text.contains(SECRET), "{text}");
+        let file = ConnectionsFile::parse(&text).unwrap();
+        let connection = &file.projects[path!("/code/shop")][0];
+        assert_eq!(connection.access_key_id.as_deref(), Some("AKIAFIRST"));
+        assert_eq!(credentials_url(connection), ENTRY);
+        assert_eq!(test.secret(ENTRY).as_deref(), Some(SECRET));
+        assert_eq!(test.credentials.state.lock().keys.len(), 1);
+
+        // The stored secret is never shown, and belongs to one key id and endpoint.
+        let form = test.edit("one");
+        form.read_with(test.cx, |form, cx| {
+            assert_eq!(ConnectionForm::text(&form.secret_access_key, cx), "");
+            assert_eq!(ConnectionForm::text(&form.access_key_id, cx), "AKIAFIRST");
+        });
+        assert!(placeholder_is_keep(&mut test));
+        test.type_into(|form| &form.url, "s3://other-bucket");
+        assert!(placeholder_is_keep(&mut test));
+        test.type_into(|form| &form.endpoint, "http://elsewhere:9000");
+        assert!(!placeholder_is_keep(&mut test));
+        test.type_into(|form| &form.endpoint, "http://localhost:9000");
+        test.type_into(|form| &form.access_key_id, "AKIASECOND");
+        assert!(!placeholder_is_keep(&mut test));
+        test.type_into(|form| &form.secret_access_key, "second-secret");
+        test.save();
+        assert!(test.form().is_none());
+        // The other connection still uses the first entry.
+        assert_eq!(test.secret(ENTRY).as_deref(), Some(SECRET));
+
+        test.edit("two");
+        test.type_into(|form| &form.access_key_id, "AKIASECOND");
+        test.save();
+        assert!(test.form().is_none());
+        assert_eq!(test.secret(ENTRY), None);
+        assert_eq!(
+            test.secret("zed-database:s3://AKIASECOND@http://localhost:9000")
+                .as_deref(),
+            Some("second-secret")
+        );
+        assert!(!test.file_text().await.contains("second-secret"));
+    }
+
+    #[gpui::test]
+    async fn test_validates_s3_access_keys(cx: &mut TestAppContext) {
+        let mut test = setup(cx).await;
+        test.add();
+        test.type_into(|form| &form.name, "files");
+        test.type_into(|form| &form.url, "s3://bucket");
+
+        test.type_into(|form| &form.secret_access_key, SECRET);
+        test.save();
+        assert_eq!(
+            test.error(),
+            (
+                Some(Field::AccessKeyId),
+                "Enter the access key ID that belongs to this secret".into()
+            )
+        );
+
+        test.type_into(|form| &form.access_key_id, "AKIAFIRST");
+        test.type_into(|form| &form.profile, "work");
+        test.save();
+        assert_eq!(
+            test.error(),
+            (
+                Some(Field::AccessKeyId),
+                "Use either an access key or a profile".into()
+            )
+        );
+
+        test.type_into(|form| &form.profile, "");
+        test.type_into(|form| &form.access_key_id, " ASIAFIRST");
+        test.save();
+        let (field, message) = test.error();
+        assert_eq!(field, Some(Field::AccessKeyId));
+        assert!(message.starts_with("Temporary keys also need a session token."));
+
+        test.type_into(|form| &form.url, "s3://AKIAFIRST:secret@bucket");
+        test.save();
+        assert_eq!(
+            test.error(),
+            (
+                Some(Field::Url),
+                "S3 urls can't contain credentials; use the access key fields".into()
+            )
+        );
+        assert!(test.credentials.state.lock().keys.is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_s3_secrets_when_testing_and_connecting(cx: &mut TestAppContext) {
+        let mut test = setup(cx).await;
+        test.add();
+        test.type_into(|form| &form.name, "files");
+        test.type_into(|form| &form.url, "s3://bucket");
+        test.type_into(|form| &form.access_key_id, "AKIAFIRST");
+
+        assert_eq!(
+            test.test_connection().await,
+            Err("this connection needs its secret access key".into())
+        );
+        test.credentials
+            .assert_reads(&["zed-database:s3://AKIAFIRST@amazonaws.com"]);
+
+        test.save();
+        assert!(test.form().is_none());
+        let store = test
+            .panel
+            .read_with(test.cx, |panel, _| panel.store().clone());
+        let id = ConnectionId {
+            project: Some(PathBuf::from(path!("/code/shop"))),
+            name: "files".into(),
+        };
+        let weak_workspace = test.workspace.downgrade();
+        let connecting = test
+            .cx
+            .update(|window, cx| ConnectionStore::client(&store, &id, weak_workspace, window, cx));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let title = loop {
+            assert!(Instant::now() < deadline, "no secret was asked for");
+            test.cx.run_until_parked();
+            let title = test.workspace.read_with(test.cx, |workspace, cx| {
+                workspace
+                    .active_modal::<PasswordPrompt>(cx)
+                    .map(|prompt| prompt.read(cx).title.clone())
+            });
+            if let Some(title) = title {
+                break title;
+            }
+        };
+        assert_eq!(title, "Secret access key for files");
+        test.workspace.update_in(test.cx, |workspace, window, cx| {
+            workspace.hide_modal(window, cx);
+        });
+        assert!(connecting.await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_switching_kinds_drops_s3_fields(cx: &mut TestAppContext) {
+        let mut test = setup(cx).await;
+        test.add();
+        test.type_into(|form| &form.name, "shop");
+        test.type_into(|form| &form.url, "s3://bucket");
+        test.type_into(|form| &form.access_key_id, "AKIAFIRST");
+        test.type_into(|form| &form.secret_access_key, SECRET);
+        test.type_into(|form| &form.url, "postgres://me@localhost/shop");
+        test.save();
+        assert!(test.form().is_none());
+
+        let text = test.file_text().await;
+        assert!(
+            !text.contains("AKIAFIRST") && !text.contains(SECRET),
+            "{text}"
+        );
+        assert!(test.credentials.state.lock().keys.is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_unavailable_keychain(cx: &mut TestAppContext) {
+        let mut test = setup(cx).await;
+        test.cx.update(|_, cx| {
+            cx.set_global(DatabaseCredentialsProvider(Arc::new(UnavailableKeychain)));
+        });
+        test.add();
+        test.type_into(|form| &form.name, "files");
+        test.type_into(|form| &form.url, "s3://bucket");
+        test.type_into(|form| &form.access_key_id, "AKIAFIRST");
+        test.type_into(|form| &form.secret_access_key, SECRET);
+        test.save();
+        let (field, message) = test.error();
+        assert_eq!(field, None);
+        assert!(message.contains("system keychain"), "{message}");
+        assert!(!message.contains(SECRET), "{message}");
+        assert!(
+            !test
+                .fs
+                .is_file(&paths::config_dir().join("databases.json"))
+                .await
+        );
+
+        let config = ConnectionsFile::parse(
+            r#"{ "connections": [{ "name": "a", "url": "postgres://me@localhost" }] }"#,
+        )
+        .unwrap()
+        .connections
+        .remove(0);
+        let weak_workspace = test.workspace.downgrade();
+        test.cx
+            .spawn(|mut cx| async move {
+                save_password(
+                    &UnavailableKeychain,
+                    &config,
+                    SECRET,
+                    &weak_workspace,
+                    &mut cx,
+                )
+                .await;
+            })
+            .await;
+        test.workspace.read_with(test.cx, |workspace, _| {
+            assert_eq!(workspace.notification_ids().len(), 1);
+        });
     }
 
     #[gpui::test]

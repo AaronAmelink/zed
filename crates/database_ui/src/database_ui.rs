@@ -6,6 +6,7 @@ mod completions;
 mod connection_form;
 mod connection_store;
 mod connections_file;
+mod credentials;
 mod database_panel;
 mod export_format_picker;
 mod history_picker;
@@ -19,6 +20,7 @@ mod staged_changes;
 use gpui::{App, EntityId, WeakEntity, actions};
 use workspace::{Workspace, item::Item};
 
+pub use credentials::DatabaseCredentialsProvider;
 pub use database_panel::DatabasePanel;
 pub use query_view::QueryView;
 
@@ -85,6 +87,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    credentials::move_development_credentials(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<DatabasePanel>(window, cx);

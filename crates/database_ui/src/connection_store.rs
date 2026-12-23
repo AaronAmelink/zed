@@ -5,19 +5,26 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use collections::HashMap;
+use credentials_provider::CredentialsProvider;
 use database_client::{
-    ConnectError, ConnectionColor, ConnectionConfig, ConnectionsFile, DatabaseClient,
+    ConnectError, ConnectionColor, ConnectionConfig, ConnectionsFile, DatabaseClient, DatabaseKind,
 };
 use futures::StreamExt as _;
-use gpui::{App, Context, Entity, Hsla, SharedString, Subscription, Task, WeakEntity, Window};
+use gpui::{
+    App, AsyncApp, Context, Entity, Hsla, SharedString, Subscription, Task, WeakEntity, Window,
+};
 use gpui_tokio::Tokio;
 use project::Project;
 use ui::ActiveTheme as _;
 use util::ResultExt as _;
-use workspace::{Workspace, create_and_open_local_file, notifications::NotifyTaskExt as _};
+use workspace::{
+    Toast, Workspace, create_and_open_local_file,
+    notifications::{NotificationId, NotifyTaskExt as _},
+};
 
 use crate::{
     connections_file::{self, INITIAL_CONNECTIONS},
+    credentials::{ENTRY_PREFIX, credentials},
     password_prompt::PasswordPrompt,
 };
 
@@ -26,9 +33,68 @@ fn connections_file_path() -> &'static PathBuf {
     PATH.get_or_init(|| paths::config_dir().join("databases.json"))
 }
 
-/// The keychain entry that holds the password for a connection url.
-pub fn credentials_url(url: &str) -> String {
-    format!("zed-database:{url}")
+/// The keychain entry that holds the password or secret access key of a connection.
+pub fn credentials_url(config: &ConnectionConfig) -> String {
+    if !matches!(config.kind(), Ok(DatabaseKind::S3)) {
+        return format!("{ENTRY_PREFIX}{}", config.url);
+    }
+    let access_key_id = config.access_key_id.as_deref().unwrap_or_default();
+    let endpoint = config
+        .endpoint
+        .as_deref()
+        .map(|endpoint| endpoint.trim_end_matches('/'))
+        .filter(|endpoint| !endpoint.is_empty())
+        .unwrap_or("amazonaws.com");
+    format!("{ENTRY_PREFIX}s3://{access_key_id}@{endpoint}")
+}
+
+/// The stored secret of a connection, if it takes one and there is one.
+pub async fn saved_password(
+    credentials: &dyn CredentialsProvider,
+    config: &ConnectionConfig,
+    cx: &AsyncApp,
+) -> Option<String> {
+    if !config.accepts_password() {
+        return None;
+    }
+    credentials
+        .read_credentials(&credentials_url(config), cx)
+        .await
+        .log_err()
+        .flatten()
+        .and_then(|(_, password)| String::from_utf8(password).ok())
+}
+
+/// Stores a password that has just opened a connection. The connection works without that,
+/// so a failure is only reported.
+pub(crate) async fn save_password(
+    credentials: &dyn CredentialsProvider,
+    config: &ConnectionConfig,
+    password: &str,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut AsyncApp,
+) {
+    struct PasswordNotSaved;
+
+    let saved = credentials
+        .write_credentials(
+            &credentials_url(config),
+            &config.name,
+            password.as_bytes(),
+            cx,
+        )
+        .await;
+    if saved.log_err().is_none() {
+        workspace
+            .update(cx, |workspace, cx| {
+                let toast = Toast::new(
+                    NotificationId::unique::<PasswordNotSaved>(),
+                    "The password could not be saved in the system keychain",
+                );
+                workspace.show_toast(toast, cx);
+            })
+            .log_err();
+    }
 }
 
 pub fn connection_color(color: ConnectionColor, cx: &App) -> Hsla {
@@ -172,7 +238,7 @@ impl ConnectionStore {
     /// Writes a change to databases.json: `replacement` takes the place of `original`, is
     /// added when there is no original, and without it the original is removed.
     ///
-    /// `password` is stored in the system keychain for the url of the replacement.
+    /// `password` is stored in the system keychain entry of the replacement.
     pub fn change_connection(
         this: &Entity<Self>,
         original: Option<ConnectionId>,
@@ -181,14 +247,12 @@ impl ConnectionStore {
         cx: &mut App,
     ) -> Task<Result<()>> {
         let fs = this.read(cx).project.read(cx).fs().clone();
-        let removed_config = match (&original, &replacement) {
-            (Some(original), None) => this
-                .read(cx)
+        let previous_config = original.as_ref().and_then(|original| {
+            this.read(cx)
                 .connection(original)
-                .map(|connection| connection.config.clone()),
-            _ => None,
-        };
-        let credentials = zed_credentials_provider::global(cx);
+                .map(|connection| connection.config.clone())
+        });
+        let credentials = credentials(cx);
         let this = this.downgrade();
 
         cx.spawn(async move |cx| {
@@ -214,7 +278,7 @@ impl ConnectionStore {
             {
                 credentials
                     .write_credentials(
-                        &credentials_url(&config.url),
+                        &credentials_url(config),
                         &config.name,
                         password.as_bytes(),
                         cx,
@@ -245,21 +309,20 @@ impl ConnectionStore {
                 this.set_file_contents(&new_text, cx);
             })?;
 
-            if let Some(removed) = removed_config
-                && removed.accepts_password()
+            if let Some(previous) = previous_config
+                && previous.accepts_password()
             {
                 let file = ConnectionsFile::parse(&new_text)?;
-                let is_url_still_used = file
+                let entry = credentials_url(&previous);
+                let is_entry_still_used = file
                     .projects
                     .values()
                     .chain([&file.connections])
                     .flatten()
-                    .any(|config| config.url == removed.url);
-                if !is_url_still_used {
-                    credentials
-                        .delete_credentials(&credentials_url(&removed.url), cx)
-                        .await
-                        .log_err();
+                    // The Windows Credential Manager ignores case in entry names.
+                    .any(|config| credentials_url(config).eq_ignore_ascii_case(&entry));
+                if !is_entry_still_used {
+                    credentials.delete_credentials(&entry, cx).await.log_err();
                 }
             }
             Ok(())
@@ -286,21 +349,13 @@ impl ConnectionStore {
             )));
         };
         let base_directory = id.project.as_deref().map(Arc::<Path>::from);
-        let credentials = zed_credentials_provider::global(cx);
-        let credentials_url = credentials_url(&config.url);
+        let credentials = credentials(cx);
         let this = this.downgrade();
 
         window.spawn(cx, async move |cx| {
             let accepts_password = config.accepts_password();
-            let mut password = None;
-            if accepts_password {
-                password = credentials
-                    .read_credentials(&credentials_url, cx)
-                    .await
-                    .log_err()
-                    .flatten()
-                    .and_then(|(_, password)| String::from_utf8(password).ok());
-            }
+            let is_object_store = matches!(config.kind(), Ok(DatabaseKind::S3));
+            let mut password = saved_password(credentials.as_ref(), &config, cx).await;
             let mut is_new_password = false;
             loop {
                 let attempt = Tokio::spawn(
@@ -315,15 +370,8 @@ impl ConnectionStore {
                 match attempt {
                     Ok(client) => {
                         if is_new_password && let Some(password) = &password {
-                            credentials
-                                .write_credentials(
-                                    &credentials_url,
-                                    &id.name,
-                                    password.as_bytes(),
-                                    cx,
-                                )
-                                .await
-                                .log_err();
+                            save_password(credentials.as_ref(), &config, password, &workspace, cx)
+                                .await;
                         }
                         this.update(cx, |this, cx| {
                             // The connection may have been edited while this one was opening.
@@ -340,14 +388,22 @@ impl ConnectionStore {
                     }
                     Err(ConnectError::Authentication(error)) if accepts_password => {
                         let previous_error = password.is_some().then(|| error.to_string().into());
-                        let entered_password = PasswordPrompt::ask(
+                        let secret_label = if is_object_store {
+                            "Secret access key"
+                        } else {
+                            "Password"
+                        };
+                        let mut entered_password = PasswordPrompt::ask(
                             &workspace,
-                            format!("Password for {}", id.name).into(),
+                            format!("{secret_label} for {}", id.name).into(),
                             previous_error,
                             cx,
                         )
                         .await?
                         .context("no password was entered")?;
+                        if is_object_store {
+                            entered_password = entered_password.trim().to_string();
+                        }
                         password = Some(entered_password);
                         is_new_password = true;
                     }

@@ -10,6 +10,10 @@ use futures::FutureExt as _;
 use gpui::{App, AsyncApp, Global};
 use release_channel::ReleaseChannel;
 
+mod database_credentials;
+
+pub use database_credentials::{move_development_credentials_to_keychain, system_keychain};
+
 /// An environment variable whose presence indicates that the system keychain
 /// should be used in development.
 ///
@@ -40,7 +44,15 @@ pub fn global(cx: &App) -> Arc<dyn CredentialsProvider> {
 }
 
 fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
-    let use_development_provider = match ReleaseChannel::try_global(cx) {
+    if uses_development_provider(cx) {
+        Arc::new(DevelopmentCredentialsProvider::new())
+    } else {
+        Arc::new(KeychainCredentialsProvider)
+    }
+}
+
+fn uses_development_provider(cx: &App) -> bool {
+    match ReleaseChannel::try_global(cx) {
         Some(ReleaseChannel::Dev) => {
             // In development we default to using the development
             // credentials provider to avoid getting spammed by relentless
@@ -53,12 +65,6 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
         Some(ReleaseChannel::Nightly | ReleaseChannel::Preview | ReleaseChannel::Stable) | None => {
             false
         }
-    };
-
-    if use_development_provider {
-        Arc::new(DevelopmentCredentialsProvider::new())
-    } else {
-        Arc::new(KeychainCredentialsProvider)
     }
 }
 

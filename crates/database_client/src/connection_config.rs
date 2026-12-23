@@ -81,6 +81,9 @@ pub struct ConnectionConfig {
     pub url: String,
     #[serde(default = "read_only_by_default", skip_serializing_if = "is_true")]
     pub read_only: bool,
+    /// S3 only. The id of an access key. Its secret is kept in the system keychain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_key_id: Option<String>,
     /// S3 only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
@@ -129,8 +132,31 @@ impl ConnectionConfig {
             Ok(DatabaseKind::Mongo) => self
                 .mongo_user_info()
                 .is_some_and(|user_info| !user_info.contains(':')),
-            Ok(DatabaseKind::Sqlite | DatabaseKind::S3) | Err(_) => false,
+            Ok(DatabaseKind::S3) => self.access_key_id.is_some(),
+            Ok(DatabaseKind::Sqlite) | Err(_) => false,
         }
+    }
+
+    /// Why the access key of an S3 connection can't be used, if it can't.
+    pub fn access_key_problem(&self) -> Option<&'static str> {
+        let access_key_id = self.access_key_id.as_deref()?;
+        if !matches!(self.kind(), Ok(DatabaseKind::S3)) {
+            None
+        } else if self.profile.is_some() {
+            Some("Use either an access key or a profile")
+        } else if access_key_id.starts_with("ASIA") {
+            Some("Temporary keys also need a session token. Use an AWS profile for them.")
+        } else {
+            None
+        }
+    }
+
+    fn trim_access_key_id(&mut self) {
+        self.access_key_id = self
+            .access_key_id
+            .take()
+            .map(|access_key_id| access_key_id.trim().to_string())
+            .filter(|access_key_id| !access_key_id.is_empty());
     }
 
     // MongoDB urls can list several hosts, which `Url` rejects.
@@ -170,9 +196,14 @@ pub fn validate_url(url: &str) -> Result<()> {
             let location = url
                 .strip_prefix("s3://")
                 .context("the url must start with s3://")?;
+            // Secret keys can contain "/", which leaves only "id:start-of-secret" before it.
             ensure!(
-                !location.split('/').next().unwrap_or_default().contains('@'),
-                "S3 urls can't contain credentials; use an AWS profile"
+                !location
+                    .split('/')
+                    .next()
+                    .unwrap_or_default()
+                    .contains(['@', ':']),
+                "S3 urls can't contain credentials; use the access key fields"
             );
         }
     }
@@ -266,16 +297,20 @@ impl ConnectionsFile {
         if text.trim().is_empty() {
             return Ok(Self::default());
         }
-        let file: Self = serde_json_lenient::from_str(text)?;
-        for group in file.projects.values().chain([&file.connections]) {
+        let mut file: Self = serde_json_lenient::from_str(text)?;
+        for group in file.projects.values_mut().chain([&mut file.connections]) {
             let mut names = HashSet::new();
             for connection in group {
+                connection.trim_access_key_id();
                 ensure!(
                     names.insert(connection.name.as_str()),
                     "connection name {:?} is used twice in the same list",
                     connection.name
                 );
                 connection.kind()?;
+                if let Some(problem) = connection.access_key_problem() {
+                    bail!("connection {:?}: {problem}", connection.name);
+                }
             }
         }
         Ok(file)
@@ -291,6 +326,7 @@ mod tests {
             name: "test".into(),
             url: url.into(),
             read_only: true,
+            access_key_id: None,
             region: None,
             endpoint: None,
             profile: None,
@@ -356,6 +392,44 @@ mod tests {
         assert!(!config("mongodb://localhost/app").accepts_password());
         assert!(!config("sqlite:app.db").accepts_password());
         assert!(!config("s3://bucket").accepts_password());
+        let mut with_access_key = config("s3://bucket");
+        with_access_key.access_key_id = Some("AKIAEXAMPLE".into());
+        assert!(with_access_key.accepts_password());
+    }
+
+    #[test]
+    fn test_parse_access_keys() {
+        let parse = |fields: &str| {
+            ConnectionsFile::parse(&format!(
+                r#"{{ "connections": [{{ "name": "a", "url": "s3://bucket"{fields} }}] }}"#
+            ))
+        };
+        let access_key_id = |fields| {
+            let file = parse(fields).ok().expect("should parse");
+            file.connections[0].access_key_id.clone()
+        };
+        assert_eq!(access_key_id(""), None);
+        assert_eq!(access_key_id(r#", "access_key_id": "  ""#), None);
+        assert_eq!(
+            access_key_id(r#", "access_key_id": " AKIAEXAMPLE ""#).as_deref(),
+            Some("AKIAEXAMPLE")
+        );
+
+        for (fields, message) in [
+            (
+                r#", "access_key_id": "AKIAEXAMPLE", "profile": "work""#,
+                "Use either an access key or a profile",
+            ),
+            (
+                r#", "access_key_id": " ASIAEXAMPLE""#,
+                "Temporary keys also need a session token",
+            ),
+            (r#", "secret_access_key": "do-not-quote""#, "unknown field"),
+        ] {
+            let error = parse(fields).err().expect("should fail").to_string();
+            assert!(error.contains(message), "{error}");
+            assert!(!error.contains("do-not-quote"), "{error}");
+        }
     }
 
     #[test]
@@ -454,6 +528,7 @@ mod tests {
             "mongodb://",
             "sqlite:",
             "s3://key:secret@bucket",
+            "s3://key:sec/ret@bucket",
         ] {
             assert!(validate_url(url).is_err(), "{url}");
         }
