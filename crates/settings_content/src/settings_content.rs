@@ -373,6 +373,9 @@ pub struct SettingsContent {
 
     pub call_hierarchy: Option<CallHierarchySettingsContent>,
 
+    /// Settings for database connections and query results.
+    pub database: Option<DatabaseSettingsContent>,
+
     pub git_panel: Option<GitPanelSettingsContent>,
     pub git_graph: Option<GitGraphSettingsContent>,
 
@@ -593,7 +596,7 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        call_hierarchy, database, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, auto_update_repository, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
@@ -1897,4 +1900,38 @@ impl std::str::FromStr for DelayMs {
             .map(DelayMs)
             .with_context(|| format!("failed to parse delay duration: {s}"))
     }
+}
+
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct DatabaseSettingsContent {
+    /// Where the rows of a query open.
+    ///
+    /// Default: new_tab
+    pub results_location: Option<ResultsLocation>,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultsLocation {
+    /// A new tab next to the query, in the same pane.
+    #[default]
+    NewTab,
+    /// A pane below the query.
+    SplitDown,
+    /// A pane to the right of the query.
+    SplitRight,
 }

@@ -23,6 +23,7 @@ use gpui_tokio::Tokio;
 use language::{Buffer, Rope};
 use multi_buffer::MultiBufferOffset;
 use project::Project;
+use settings::Settings as _;
 use ui::{SpinnerLabel, prelude::*};
 use util::ResultExt as _;
 use workspace::{
@@ -35,6 +36,7 @@ use crate::{
     CancelQuery, OpenQueryHistory, RunQuery,
     completions::SchemaCompletionProvider,
     connection_store::{ConnectionId, ConnectionStore},
+    database_settings::{DatabaseSettings, ResultsLocation},
     error_message,
     history_picker::HistoryPicker,
     is_open,
@@ -65,7 +67,10 @@ pub struct QueryView {
     status: Status,
     session: SharedSession,
     session_claim: Option<SessionClaim>,
-    results_pane: Option<WeakEntity<Pane>>,
+    /// The pane that results were last split off to, and in which direction.
+    results_pane: Option<(SplitDirection, WeakEntity<Pane>)>,
+    /// The tab that the running statement was started from, if it wasn't this one.
+    run_origin: Option<EntityId>,
     results_tabs_opened: usize,
     client: Option<DatabaseClient>,
     /// The statement that the server is running, and since when.
@@ -276,6 +281,7 @@ impl QueryView {
             session: SharedSession::default(),
             session_claim: None,
             results_pane: None,
+            run_origin: None,
             results_tabs_opened: 0,
             client: None,
             running_statement: None,
@@ -348,6 +354,17 @@ impl QueryView {
     }
 
     pub(crate) fn run(&mut self, statement: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_from(cx.entity_id(), statement, window, cx);
+    }
+
+    /// Like [`Self::run`], for a statement that the user started from the tab `origin`.
+    pub(crate) fn run_from(
+        &mut self,
+        origin: EntityId,
+        statement: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.query_task.is_some() {
             return;
         }
@@ -358,6 +375,7 @@ impl QueryView {
             return;
         };
         self.session_claim = Some(claim);
+        self.run_origin = Some(origin);
         self.status = Status::Running;
         cx.notify();
 
@@ -536,7 +554,7 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Adds a tab with the rows of one run below the query editor, without moving focus.
+    /// Adds a tab with the rows of one run where the settings say.
     fn open_results(
         &mut self,
         statement: String,
@@ -585,7 +603,50 @@ impl QueryView {
                 cx,
             )
         });
-        let previous_pane = self.results_pane.as_ref().and_then(WeakEntity::upgrade);
+        match DatabaseSettings::get_global(cx).results_location {
+            ResultsLocation::NewTab => {
+                let query_view_id = cx.entity_id();
+                let origin = self.run_origin.take().unwrap_or(query_view_id);
+                // Adding to the query's own pane reads this view, so this update has to end first.
+                window.defer(cx, move |window, cx| {
+                    add_results_tab(query_pane, results_view, query_view_id, origin, window, cx);
+                });
+            }
+            ResultsLocation::SplitDown => self.add_results_split(
+                SplitDirection::Down,
+                workspace,
+                query_pane,
+                results_view,
+                window,
+                cx,
+            ),
+            ResultsLocation::SplitRight => self.add_results_split(
+                SplitDirection::Right,
+                workspace,
+                query_pane,
+                results_view,
+                window,
+                cx,
+            ),
+        }
+        Ok(())
+    }
+
+    /// Adds the results to a pane next to the query, without moving focus.
+    fn add_results_split(
+        &mut self,
+        direction: SplitDirection,
+        workspace: Entity<Workspace>,
+        query_pane: Entity<Pane>,
+        results_view: Entity<ResultsView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_pane = self
+            .results_pane
+            .as_ref()
+            .filter(|(previous_direction, _)| *previous_direction == direction)
+            .and_then(|(_, pane)| pane.upgrade());
         let results_pane = workspace.update(cx, |workspace, cx| {
             let focused = window.focused(cx);
             let open_pane = previous_pane
@@ -594,9 +655,8 @@ impl QueryView {
             let takes_focus = open_pane
                 .as_ref()
                 .is_some_and(|pane| pane.read(cx).has_focus(window, cx));
-            let pane = open_pane.unwrap_or_else(|| {
-                workspace.split_pane(query_pane, SplitDirection::Down, window, cx)
-            });
+            let pane = open_pane
+                .unwrap_or_else(|| workspace.split_pane(query_pane, direction, window, cx));
             let destination_index = pane.read(cx).items_len();
             workspace.add_item(
                 pane.clone(),
@@ -613,8 +673,7 @@ impl QueryView {
             }
             pane
         });
-        self.results_pane = Some(results_pane.downgrade());
-        Ok(())
+        self.results_pane = Some((direction, results_pane.downgrade()));
     }
 
     fn cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
@@ -905,6 +964,54 @@ impl Item for QueryView {
             Ok(())
         })
     }
+}
+
+/// Adds the results after the query and its earlier results, and shows them unless the user has
+/// moved on since starting the statement from the tab `origin`.
+fn add_results_tab(
+    query_pane: Entity<Pane>,
+    results_view: Entity<ResultsView>,
+    query_view_id: EntityId,
+    origin: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    query_pane.update(cx, |pane, cx| {
+        let previously_active = pane.active_item().map(|item| item.boxed_clone());
+        let is_waiting = previously_active
+            .as_ref()
+            .is_some_and(|item| item.item_id() == origin)
+            && pane.has_focus(window, cx);
+        let destination_index = pane
+            .items()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.item_id() == query_view_id
+                    || item
+                        .downcast::<ResultsView>()
+                        .is_some_and(|results| results.read(cx).query_view_id() == query_view_id)
+            })
+            .map(|(index, _)| index + 1)
+            .last()
+            .unwrap_or_else(|| pane.items_len());
+        pane.add_item_inner(
+            Box::new(results_view),
+            is_waiting,
+            is_waiting,
+            is_waiting,
+            Some(destination_index),
+            window,
+            cx,
+        );
+        // A tab added without being activated shifts the active index past the tabs after it.
+        if !is_waiting
+            && let Some(active) = previously_active
+            && let Some(index) = pane.index_for_item(active.as_ref())
+            && index != pane.active_item_index()
+        {
+            pane.activate_item(index, false, false, window, cx);
+        }
+    });
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ use crate::{
     settings::RowIdentifiers,
     types::{DataRow, DisplayRow, LineNumber},
 };
+use gpui::{InteractiveElement as _, MouseButton};
 use ui::{
     ActiveTheme as _, AnyElement, ButtonCommon as _, ButtonSize, Clickable, Context,
     FluentBuilder as _, IconButton, IconButtonShape, IconName, IconSize, IntoElement as _,
@@ -188,6 +189,30 @@ impl TableView {
             .font_buffer(cx)
             .text_ui(cx)
             .child(row_identifier)
+            .when(self.has_custom_mouse_actions, |cell| {
+                let row = data_row.0;
+                let view = cx.entity();
+                cell.debug_selector(move || format!("table-row-number-{row}"))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, {
+                        let view = view.clone();
+                        move |event, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.handle_row_number_mouse_down(
+                                    row,
+                                    event.modifiers.shift,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+                    .on_mouse_move(move |event, _window, cx| {
+                        if event.dragging() {
+                            view.update(cx, |this, cx| this.handle_row_number_drag(row, cx));
+                        }
+                    })
+            })
             .into_any_element();
         Some(value)
     }

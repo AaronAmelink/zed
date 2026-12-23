@@ -45,6 +45,7 @@ impl ResultsView {
     }
 
     fn export(&mut self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_cell_input(window, cx);
         if self.is_occupied(cx) {
             return;
         }

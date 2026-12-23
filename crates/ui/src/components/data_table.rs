@@ -18,6 +18,7 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, list, transparent_black, uniform_list,
 };
 
+mod fit_handles;
 pub mod table_row;
 #[cfg(test)]
 mod tests;
@@ -34,6 +35,12 @@ pub struct ResizableColumnsState {
     initial_widths: TableRow<AbsoluteLength>,
     widths: TableRow<AbsoluteLength>,
     resize_behavior: TableRow<TableResizeBehavior>,
+    /// The divider under the mouse and the region of the table it is hovered in.
+    hovered_divider: Option<(usize, &'static str)>,
+    dragged_divider: Option<usize>,
+    /// How far from the divider the drag started.
+    grab_offset: Pixels,
+    pressed_at: Pixels,
 }
 
 impl ResizableColumnsState {
@@ -51,6 +58,10 @@ impl ResizableColumnsState {
             initial_widths: widths.clone(),
             widths,
             resize_behavior: resize_behavior.into_table_row(cols),
+            hovered_divider: None,
+            dragged_divider: None,
+            grab_offset: px(0.),
+            pressed_at: px(0.),
         }
     }
 
@@ -73,7 +84,10 @@ impl ResizableColumnsState {
         // h_scroll_offset is negative when scrolled right; subtracting it maps drag_x to the
         // column's natural (unscrolled) position. Only scrollable columns reach this path —
         // pinned dividers are rendered non-interactive.
-        let drag_x = drag_event.event.position.x - drag_event.bounds.left() - h_scroll_offset;
+        let drag_x = drag_event.event.position.x
+            - drag_event.bounds.left()
+            - h_scroll_offset
+            - self.grab_offset;
         self.drag_to(col_idx, drag_x, window.rem_size());
         cx.notify();
     }
@@ -371,6 +385,7 @@ pub struct Table {
     /// Optional per-column visibility mask. When set, it overrides any filter derived from the
     /// column width config. Columns whose entry is `true` are hidden.
     column_filter: Option<TableRow<bool>>,
+    on_fit_column: Option<fit_handles::FitColumnCallback>,
 }
 
 impl Table {
@@ -391,7 +406,18 @@ impl Table {
             column_width_config: ColumnWidthConfig::auto(),
             pinned_cols: 0,
             column_filter: None,
+            on_fit_column: None,
         }
+    }
+
+    /// Gives `Resizable` columns dividers that are easy to grab in the header, are highlighted
+    /// over the whole table, and call `on_fit` instead of resetting the width on double-click.
+    pub fn column_fit_handles(
+        mut self,
+        on_fit: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_fit_column = Some(Rc::new(on_fit));
+        self
     }
 
     /// Sets a per-column visibility mask. Columns whose entry is `true` are filtered out (hidden).
@@ -988,6 +1014,7 @@ fn render_resize_handles_resizable(
     columns_state: &Entity<ResizableColumnsState>,
     pinned_cols: usize,
     h_scroll_handle: Option<&ScrollHandle>,
+    interactive: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1005,7 +1032,7 @@ fn render_resize_handles_resizable(
             &widths,
             &resize_behavior,
             0..n_cols,
-            true,
+            interactive,
             rem_size,
             window,
             cx,
@@ -1048,7 +1075,7 @@ fn render_resize_handles_resizable(
         &widths,
         &resize_behavior,
         pinned_cols..n_cols,
-        true,
+        interactive,
         rem_size,
         window,
         cx,
@@ -1110,18 +1137,27 @@ impl RenderOnce for Table {
 
         let table_context = TableRenderContext::new(&self, h_scroll_handle.clone(), cx);
 
-        let header_resize_info =
-            interaction_state
-                .as_ref()
-                .and_then(|_| match &self.column_width_config {
-                    ColumnWidthConfig::Redistributable { columns_state, .. } => {
-                        Some(HeaderResizeInfo::from_redistributable(columns_state, cx))
-                    }
-                    ColumnWidthConfig::Resizable(entity) => {
-                        Some(HeaderResizeInfo::from_resizable(entity, cx))
-                    }
-                    _ => None,
-                });
+        let fit_handles = interaction_state.as_ref().and_then(|_| {
+            match (&self.column_width_config, self.on_fit_column.take()) {
+                (ColumnWidthConfig::Resizable(entity), Some(on_fit)) => {
+                    Some((entity.clone(), on_fit))
+                }
+                _ => None,
+            }
+        });
+
+        let header_resize_info = interaction_state
+            .as_ref()
+            .filter(|_| fit_handles.is_none())
+            .and_then(|_| match &self.column_width_config {
+                ColumnWidthConfig::Redistributable { columns_state, .. } => {
+                    Some(HeaderResizeInfo::from_redistributable(columns_state, cx))
+                }
+                ColumnWidthConfig::Resizable(entity) => {
+                    Some(HeaderResizeInfo::from_resizable(entity, cx))
+                }
+                _ => None,
+            });
 
         // Pinned mode sizes each row internally, so no fixed table_width or h_scroll_container.
         let table_width = if uses_pinned_layout {
@@ -1163,6 +1199,7 @@ impl RenderOnce for Table {
                             entity,
                             pinned_cols,
                             h_scroll_handle.as_ref(),
+                            fit_handles.is_none(),
                             window,
                             cx,
                         )),
@@ -1175,18 +1212,42 @@ impl RenderOnce for Table {
 
         let is_resizable = resizable_entity.is_some();
 
+        let [header_fit_handles, body_fit_handles] = [
+            fit_handles::HandleRegion::Header,
+            fit_handles::HandleRegion::Body,
+        ]
+        .map(|region| {
+            fit_handles.as_ref().map(|(columns_state, on_fit)| {
+                fit_handles::render_fit_handles(
+                    columns_state,
+                    pinned_cols,
+                    h_scroll_handle.as_ref(),
+                    region,
+                    on_fit,
+                    window,
+                    cx,
+                )
+            })
+        });
+
         let table = div()
             .when_some(table_width, |this, width| this.w(width))
             .h_full()
             .v_flex()
             .when_some(self.headers.take(), |this, headers| {
-                this.child(render_table_header(
+                let header = render_table_header(
                     headers,
                     table_context.clone(),
                     header_resize_info,
                     interaction_state.as_ref().map(Entity::entity_id),
                     cx,
-                ))
+                );
+                match header_fit_handles {
+                    Some(handles) => {
+                        this.child(div().relative().w_full().child(header).child(handles))
+                    }
+                    None => this.child(header),
+                }
             })
             .when_some(redistributable_entity, |this, widths| {
                 bind_redistributable_columns(this, widths, self.column_filter.clone())
@@ -1284,7 +1345,8 @@ impl RenderOnce for Table {
                             .with_sizing_behavior(ListSizingBehavior::Auto),
                         ),
                     })
-                    .when_some(resize_handles, |parent, handles| parent.child(handles));
+                    .when_some(resize_handles, |parent, handles| parent.child(handles))
+                    .when_some(body_fit_handles, |parent, handles| parent.child(handles));
 
                 content.into_any_element()
             })

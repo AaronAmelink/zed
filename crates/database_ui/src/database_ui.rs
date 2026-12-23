@@ -8,6 +8,7 @@ mod connection_store;
 mod connections_file;
 mod credentials;
 mod database_panel;
+mod database_settings;
 mod export_format_picker;
 mod history_picker;
 mod password_prompt;
@@ -57,8 +58,20 @@ actions!(
         CopyCells,
         /// Copies the selected rows of the query results.
         CopyRows,
-        /// Stages a new value for the focused cell of the query results.
+        /// Edits the focused cell of the query results, with its value selected.
         EditCell,
+        /// Edits the focused cell of the query results, with the cursor before its value.
+        EditCellAtStart,
+        /// Edits the focused cell of the query results, with the cursor after its value.
+        EditCellAtEnd,
+        /// Types a new value for the focused cell of the query results.
+        ReplaceCell,
+        /// Edits the focused cell of the query results in a window.
+        EditCellInWindow,
+        /// Runs the statement of the query results again.
+        RefreshResults,
+        /// Shows the query editor that the results came from.
+        ShowQuery,
         /// Stages a new row at the bottom of the query results.
         NewRow,
         /// Stages a copy of the current row, without its primary key.

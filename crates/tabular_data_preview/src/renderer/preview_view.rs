@@ -6,6 +6,7 @@ use super::settings::settings_popover_menu;
 
 impl Render for TableView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fit_pending_columns(window, cx);
         let theme = cx.theme();
         let row_height = window.pixel_snap(window.line_height());
         if row_height != self.row_height {
@@ -18,13 +19,22 @@ impl Render for TableView {
         }
         let render_prep_start = std::time::Instant::now();
         let table_with_settings = v_flex()
-            .key_context("TableView")
+            // Keys of the table must not apply while typing in a cell.
+            .key_context(if self.embedded_cell.is_some() {
+                "TableViewEditing"
+            } else {
+                "TableView"
+            })
             .size_full()
             .bg(theme.colors().editor_background)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::move_focused_cell))
             .on_action(cx.listener(Self::extend_selection))
             .on_action(cx.listener(Self::clear_selection))
+            .on_action(cx.listener(Self::widen_column))
+            .on_action(cx.listener(Self::narrow_column))
+            .on_action(cx.listener(Self::fit_focused_column))
+            .on_action(cx.listener(Self::fit_every_column))
             .child({
                 let is_loading = self.is_loading;
                 if is_loading || self.engine.contents.number_of_cols == 0 {

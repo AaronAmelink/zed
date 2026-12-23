@@ -202,6 +202,7 @@ impl VsCodeSettings {
             experimental: Default::default(),
             extension: ExtensionSettingsContent::default(),
             call_hierarchy: None,
+            database: None,
             file_finder: None,
             git: self.git_settings_content(),
             git_panel: self.git_panel_settings_content(),

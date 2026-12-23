@@ -37,6 +37,18 @@ pub(crate) fn with_copy_on_right_click<E: StatefulInteractiveElement>(
         }))
 }
 
+pub(crate) fn with_lines_tooltip<E: StatefulInteractiveElement>(
+    element: E,
+    lines: Vec<SharedString>,
+) -> E {
+    element.tooltip(Tooltip::element(move |_window, cx| {
+        v_flex()
+            .font_buffer(cx)
+            .children(lines.iter().cloned().map(|line| div().child(line)))
+            .into_any_element()
+    }))
+}
+
 impl TableView {
     /// Create selectable table cell with mouse event handlers.
     pub fn create_selectable_cell(
@@ -44,29 +56,50 @@ impl TableView {
         data_cell_id: DataCellId,
         cell_content: SharedString,
         vertical_alignment: VerticalAlignment,
+        has_custom_mouse_actions: bool,
         cx: &Context<TableView>,
     ) -> AnyElement {
         let view = cx.entity();
-        create_table_cell(display_cell_id, cell_content, vertical_alignment, cx)
-            .on_mouse_down(MouseButton::Left, {
-                let view = view.clone();
-                move |event: &MouseDownEvent, window, cx| {
+        create_table_cell(
+            display_cell_id,
+            cell_content,
+            vertical_alignment,
+            has_custom_mouse_actions,
+            cx,
+        )
+        .when(has_custom_mouse_actions, |cell| {
+            let view = view.clone();
+            cell.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.handle_cell_right_click(
+                        data_cell_id.row.0,
+                        data_cell_id.col.0,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                });
+            })
+        })
+        .on_mouse_down(MouseButton::Left, {
+            let view = view.clone();
+            move |event: &MouseDownEvent, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.handle_cell_mouse_down(data_cell_id, event, window, cx);
+                });
+            }
+        })
+        .on_mouse_move({
+            let view = view;
+            move |event: &MouseMoveEvent, _window, cx| {
+                if event.dragging() {
                     view.update(cx, |this, cx| {
-                        this.handle_cell_mouse_down(data_cell_id, event, window, cx);
+                        this.handle_cell_mouse_move(data_cell_id, cx);
                     });
                 }
-            })
-            .on_mouse_move({
-                let view = view;
-                move |event: &MouseMoveEvent, _window, cx| {
-                    if event.dragging() {
-                        view.update(cx, |this, cx| {
-                            this.handle_cell_mouse_move(data_cell_id, cx);
-                        });
-                    }
-                }
-            })
-            .into_any_element()
+            }
+        })
+        .into_any_element()
     }
 }
 
@@ -75,6 +108,7 @@ fn create_table_cell(
     display_cell_id: DisplayCellId,
     cell_content: SharedString,
     vertical_alignment: VerticalAlignment,
+    has_custom_mouse_actions: bool,
     cx: &Context<'_, TableView>,
 ) -> gpui::Stateful<Div> {
     let cell = div()
@@ -91,6 +125,10 @@ fn create_table_cell(
             VerticalAlignment::Center => div.items_center(),
         })
         .font_buffer(cx);
-    with_copy_on_right_click(cell, cell_content.clone(), "Right click to copy content")
-        .child(div().child(cell_content))
+    if has_custom_mouse_actions {
+        with_lines_tooltip(cell, vec![cell_content.clone()])
+    } else {
+        with_copy_on_right_click(cell, cell_content.clone(), "Right click to copy content")
+    }
+    .child(div().child(cell_content))
 }

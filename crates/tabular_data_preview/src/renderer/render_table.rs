@@ -43,6 +43,15 @@ impl TableView {
             .header(headers)
             .disable_base_style()
             .pin_cols(1)
+            .column_fit_handles({
+                let view = cx.entity();
+                move |column, window, cx| {
+                    // The first column of the grid holds the row numbers.
+                    if let Some(column) = column.checked_sub(1) {
+                        view.update(cx, |this, cx| this.fit_column(column, window, cx));
+                    }
+                }
+            })
             .map(|table| {
                 let row_identifier_text_color = cx.theme().colors().editor_line_number;
                 match self.settings.rendering_with {
@@ -131,6 +140,28 @@ impl TableView {
         for col in (0..this.engine.contents.number_of_cols).map(AnyColumn) {
             let table_cell = row.expect_get(col);
 
+            if let Some(embedded) = this
+                .embedded_cell
+                .as_ref()
+                .filter(|cell| cell.row == data_row.0 && cell.column == col.0)
+            {
+                elements.push(
+                    div()
+                        .debug_selector(|| "table-embedded-cell".into())
+                        .size_full()
+                        .h(row_height)
+                        .flex()
+                        .items_center()
+                        .px_0p5()
+                        .border_1()
+                        .border_color(cx.theme().colors().border_focused)
+                        .bg(cx.theme().colors().editor_background)
+                        .child(embedded.view.clone())
+                        .into_any_element(),
+                );
+                continue;
+            }
+
             // TODO: Introduce `<null>` cell type
             let cell_content = table_cell.display_value().cloned().unwrap_or_default();
 
@@ -186,6 +217,7 @@ impl TableView {
                     data_cell_id,
                     cell_content,
                     this.settings.vertical_alignment,
+                    this.has_custom_mouse_actions,
                     cx,
                 ));
 
@@ -193,6 +225,7 @@ impl TableView {
                 div()
                     .size_full()
                     .when_some(cell_bg, |div, color| div.bg(color))
+                    .debug_selector(move || format!("table-cell-{}-{}", data_row.0, col.0))
                     .when(this.settings.show_debug_info, |parent| {
                         parent.child(div().text_color(row_identifier_text_color).child(
                             match table_cell {

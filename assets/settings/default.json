@@ -1599,6 +1599,14 @@
     // Default: medium
     "modal_max_width": "medium",
   },
+  // Settings for database connections and query results.
+  "database": {
+    // Where the rows of a query open:
+    //  - "new_tab": a new tab next to the query, which is activated
+    //  - "split_down": a pane below the query, which keeps the focus
+    //  - "split_right": a pane to the right of the query, which keeps the focus
+    "results_location": "new_tab",
+  },
   // Settings related to the command palette.
   "command_palette": {
     // Whether to use command history ranking for sorting in the command palette.

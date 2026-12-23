@@ -37,6 +37,7 @@ impl ResultsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.finish_cell_input(window, cx);
         if self.staged.is_empty() {
             self.report("No changes to save", cx);
             return Task::ready(Ok(()));

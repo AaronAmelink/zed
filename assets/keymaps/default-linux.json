@@ -1750,6 +1750,9 @@
   {
     "context": "DatabaseResults > TableView",
     "bindings": {
+      "shift-enter": "database::EditCellInWindow",
+      "f5": "database::RefreshResults",
+      "ctrl-shift-r": "database::RefreshResults",
       "ctrl-c": "database::CopyCells",
       "ctrl-shift-c": "database::CopyRows",
       "enter": "database::EditCell",
@@ -1852,6 +1855,16 @@
       "up": "menu::SelectPrevious",
       "down": "menu::SelectNext",
       "f5": "claude_code::RefreshBoard",
+    },
+  },
+  {
+    "context": "DatabaseCellInput && !choice > Editor",
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious",
+      "ctrl-shift-delete": "database::SaveNull",
     },
   },
 ]

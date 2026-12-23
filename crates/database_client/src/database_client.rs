@@ -3,6 +3,7 @@
 //! Futures returned from this crate must be polled on a Tokio runtime.
 
 mod cell_edit;
+mod column_details;
 mod connection_config;
 mod export;
 mod foreign_keys;
@@ -18,6 +19,7 @@ use std::{fmt, path::Path, sync::Arc, time::Duration};
 use anyhow::{Context as _, Result, bail};
 
 pub use cell_edit::{CellEdit, DocumentId, ensure_editable};
+pub use column_details::ColumnDetails;
 pub use connection_config::{
     ConnectionColor, ConnectionConfig, ConnectionsFile, DatabaseKind, take_url_password,
     validate_url,
@@ -217,6 +219,21 @@ impl DatabaseClient {
         match &self.backend {
             Backend::Sql(client) => client.run(session, statement, max_rows).await,
             Backend::Mongo(client) => client.run(statement, max_rows).await,
+            Backend::ObjectStore(_) => bail!("S3 connections can only be browsed"),
+        }
+    }
+
+    /// The catalog's description of each result column, or `None` for a column that isn't a plain
+    /// column of the one table behind the result.
+    pub async fn column_details(
+        &self,
+        session: &QuerySession,
+        statement: &str,
+        columns: &[String],
+    ) -> Result<Vec<Option<ColumnDetails>>> {
+        match &self.backend {
+            Backend::Sql(client) => client.column_details(session, statement, columns).await,
+            Backend::Mongo(_) => Ok(vec![None; columns.len()]),
             Backend::ObjectStore(_) => bail!("S3 connections can only be browsed"),
         }
     }

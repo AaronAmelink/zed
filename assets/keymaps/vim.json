@@ -1418,7 +1418,21 @@
       "g y": "database::CopyResultsAs",
       // `:w` in the command palette only saves editors.
       ": w enter": "workspace::Save",
-      "i": "database::EditCell",
+      "i": "database::EditCellAtStart",
+      "a": "database::EditCellAtEnd",
+      "g i": "database::EditCellInWindow",
+      "g q": "database::ShowQuery",
+      "shift-r": "database::RefreshResults",
+      ">": "tabular_data::WidenColumn",
+      "<": "tabular_data::NarrowColumn",
+      "=": "tabular_data::FitColumn",
+      "g =": "tabular_data::FitAllColumns",
+      "shift-h": "pane::ActivatePreviousItem",
+      "shift-l": "pane::ActivateNextItem",
+      "ctrl-h": "workspace::ActivatePaneLeft",
+      "ctrl-j": "workspace::ActivatePaneDown",
+      "ctrl-k": "workspace::ActivatePaneUp",
+      "ctrl-l": "workspace::ActivatePaneRight",
     },
   },
   {
@@ -1536,6 +1550,13 @@
       "ctrl-j": "workspace::ActivatePaneDown",
       "ctrl-k": "workspace::ActivatePaneUp",
       "ctrl-l": "workspace::ActivatePaneRight",
+    },
+  },
+  {
+    "context": "DatabaseCellInput && !choice > Editor",
+    "bindings": {
+      "escape": "menu::Confirm",
+      "ctrl-c": "menu::Cancel",
     },
   },
 ]

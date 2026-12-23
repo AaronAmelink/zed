@@ -1,6 +1,10 @@
+mod cell_input;
+mod column_info;
+mod editing;
 mod exporting;
 mod follow_reference;
 mod load_more;
+mod mouse;
 mod saving;
 mod staging;
 
@@ -8,12 +12,13 @@ use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
 use database_client::{
-    DatabaseClient, DatabaseKind, DocumentId, MAX_QUERY_ROWS, QueryOutput, QuerySession,
+    ColumnDetails, DatabaseClient, DatabaseKind, DocumentId, MAX_QUERY_ROWS, QueryOutput,
+    QuerySession,
 };
 use fs::Fs;
 use gpui::{
-    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, Render,
-    SharedString, Subscription, Task, WeakEntity, Window,
+    App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    KeyContext, Render, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use gpui_tokio::Tokio;
 use project::Project;
@@ -91,7 +96,7 @@ pub struct ResultsView {
     pub(crate) table: Entity<TableView>,
     /// The statement that returned these results, which the editor may no longer contain.
     statement: String,
-    columns: Vec<String>,
+    pub(crate) columns: Vec<String>,
     /// The rows as the database holds them. `table` shows them with the staged changes.
     pub(crate) rows: Vec<Vec<Option<SharedString>>>,
     document_ids: Vec<Option<DocumentId>>,
@@ -114,9 +119,16 @@ pub struct ResultsView {
     running_session: Option<Arc<QuerySession>>,
     pub(crate) is_visual_mode: bool,
     focus_handle: FocusHandle,
+    pub(crate) cell_input: Option<editing::ActiveCellInput>,
+    context_menu: Option<mouse::OpenContextMenu>,
+    /// One per column once the catalog has answered, and empty until then.
+    pub(crate) column_details: Vec<Option<ColumnDetails>>,
+    column_details_task: Option<Task<()>>,
+    /// Whether the statement is one whose rows can be added and removed.
+    pub(crate) has_editable_rows: bool,
     /// The table has no cell to select until it has sorted its rows in the background.
     initial_selection: Option<Subscription>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl ResultsView {
@@ -137,6 +149,8 @@ impl ResultsView {
         let table = cx.new(|cx| {
             let mut table = TableView::new(window, cx);
             table.enable_selection();
+            table.set_custom_mouse_actions(true);
+            table.fit_initial_column_widths();
             table.set_contents(contents, cx);
             table
         });
@@ -148,6 +162,7 @@ impl ResultsView {
         });
         let focus_handle = cx.focus_handle();
         let subscriptions = [
+            cx.subscribe_in(&table, window, Self::handle_table_event),
             cx.on_focus(&focus_handle, window, |this, window, cx| {
                 this.table
                     .update(cx, |table, cx| table.ensure_selection(cx));
@@ -156,7 +171,7 @@ impl ResultsView {
             // Closing the window releases the tab without removing it from its pane.
             cx.on_release(|this, cx| this.cancel_on_release(cx)),
         ];
-        Self {
+        let mut results = Self {
             title,
             workspace,
             query_view,
@@ -179,9 +194,21 @@ impl ResultsView {
             running_session: None,
             is_visual_mode: false,
             focus_handle,
+            cell_input: None,
+            context_menu: None,
+            column_details: Vec::new(),
+            column_details_task: None,
+            has_editable_rows: false,
             initial_selection: Some(initial_selection),
             _subscriptions: subscriptions,
-        }
+        };
+        results.load_column_details(cx);
+        results
+    }
+
+    /// The query editor that these results came from.
+    pub(crate) fn query_view_id(&self) -> EntityId {
+        self.query_view.entity_id()
     }
 
     fn toggle_visual_mode(&mut self, _: &ToggleVisualMode, _: &mut Window, cx: &mut Context<Self>) {
@@ -353,6 +380,11 @@ impl ResultsView {
             ResultsStatus::Finished(message) => Some(message.clone()),
         };
         let change_count = self.staged.change_count();
+        let selection_size = self
+            .table
+            .read(cx)
+            .selection_size()
+            .filter(|&(rows, columns)| rows * columns > 1);
         h_flex()
             .flex_none()
             .w_full()
@@ -373,6 +405,13 @@ impl ResultsView {
                             Label::new(unsaved_changes(change_count))
                                 .size(LabelSize::Small)
                                 .color(Color::Modified),
+                        )
+                    })
+                    .when_some(selection_size, |this, (rows, columns)| {
+                        this.child(
+                            Label::new(selection_label(rows, columns))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
                         )
                     })
                     .when(is_working, |this| this.child(SpinnerLabel::new()))
@@ -421,6 +460,12 @@ impl ResultsView {
 fn unsaved_changes(count: usize) -> String {
     let noun = if count == 1 { "change" } else { "changes" };
     format!("{count} unsaved {noun}")
+}
+
+fn selection_label(rows: usize, columns: usize) -> String {
+    let row_noun = if rows == 1 { "row" } else { "rows" };
+    let column_noun = if columns == 1 { "column" } else { "columns" };
+    format!("{rows} {row_noun} × {columns} {column_noun} selected")
 }
 
 pub fn access_label(read_only: bool) -> Label {
@@ -529,6 +574,13 @@ impl Render for ResultsView {
             .on_action(cx.listener(Self::copy_cells))
             .on_action(cx.listener(Self::copy_rows))
             .on_action(cx.listener(Self::edit_cell))
+            .on_action(cx.listener(Self::edit_cell_at_start))
+            .on_action(cx.listener(Self::edit_cell_at_end))
+            .on_action(cx.listener(Self::replace_cell))
+            .on_action(cx.listener(Self::edit_cell_in_window))
+            .on_action(cx.listener(Self::set_null))
+            .on_action(cx.listener(Self::refresh_results))
+            .on_action(cx.listener(Self::show_query))
             .on_action(cx.listener(Self::new_row))
             .on_action(cx.listener(Self::duplicate_row))
             .on_action(cx.listener(Self::delete_rows))
@@ -540,8 +592,13 @@ impl Render for ResultsView {
             .on_action(cx.listener(Self::load_more))
             .on_action(cx.listener(Self::export_results))
             .on_action(cx.listener(Self::copy_results_as))
+            .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(self.table.clone()))
+            .when(self.can_add_rows(cx), |this| {
+                this.child(self.render_new_row_line(cx))
+            })
             .child(self.render_status_bar(cx))
+            .children(self.render_context_menu())
             .when_some(
                 match &self.status {
                     ResultsStatus::Failed(message) => Some(message.clone()),

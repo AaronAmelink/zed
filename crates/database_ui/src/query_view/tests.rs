@@ -175,6 +175,18 @@ fn bind_vim_keys(cx: &mut TestAppContext) {
     });
 }
 
+fn split_results_below(cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        settings::SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.database = Some(settings::DatabaseSettingsContent {
+                    results_location: Some(settings::ResultsLocation::SplitDown),
+                });
+            });
+        });
+    });
+}
+
 fn output(rows: usize) -> QueryOutput {
     QueryOutput {
         columns: vec!["id".into(), "name".into()],
@@ -230,6 +242,7 @@ async fn test_each_run_opens_a_tab_below_the_query(cx: &mut TestAppContext) {
         ..
     } = setup_query_view("", cx).await;
     let query_pane = pane_of(&workspace, &view, cx);
+    split_results_below(cx);
 
     create_users(&view, cx).await;
     assert!(results_views(&workspace, cx).is_empty());
@@ -321,6 +334,8 @@ async fn test_vim_keys(cx: &mut TestAppContext) {
         cx,
     )
     .await;
+
+    split_results_below(cx);
 
     cx.simulate_keystrokes("enter");
     wait_for_query(&view, cx).await;

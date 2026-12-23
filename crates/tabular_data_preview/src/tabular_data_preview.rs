@@ -8,7 +8,9 @@ use workspace::{Item, Pane, Workspace};
 
 use crate::parser::EditorState;
 
-pub use crate::table_view::{CellSelection, Highlight, Highlights, PerformanceMetrics, TableView};
+pub use crate::table_view::{
+    CellSelection, Highlight, Highlights, PerformanceMetrics, TableView, TableViewEvent,
+};
 
 mod parser;
 mod renderer;
@@ -20,6 +22,20 @@ pub mod types;
 actions!(
     tabular_data,
     [OpenPreview, OpenPreviewToTheSide, ClearSelection]
+);
+
+actions!(
+    tabular_data,
+    [
+        /// Widens the column of the focused cell.
+        WidenColumn,
+        /// Narrows the column of the focused cell.
+        NarrowColumn,
+        /// Fits the column of the focused cell to its content.
+        FitColumn,
+        /// Fits every column to its content.
+        FitAllColumns,
+    ]
 );
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, JsonSchema)]

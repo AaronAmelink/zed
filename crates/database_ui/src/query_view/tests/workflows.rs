@@ -1,5 +1,7 @@
 //! Drives the grid with keystrokes against a real SQLite database.
 
+mod table;
+
 use std::time::Duration;
 
 use gpui::{TestAppContext, VisualTestContext};
@@ -52,17 +54,11 @@ fn wait_for_review(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) ->
     review(workspace, cx).unwrap()
 }
 
-/// Opens the cell editor on the focused cell and replaces the text in it.
-fn edit_cell(workspace: &Entity<Workspace>, text: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes("i");
-    wait_until(cx, "the cell editor", |cx| {
-        workspace.read_with(cx, |workspace, cx| {
-            workspace.active_modal::<CellEditor>(cx).is_some()
-        })
-    });
-    cx.simulate_keystrokes("g g 0 d shift-g i");
+/// Edits the focused cell and replaces the text in it.
+fn edit_cell(text: &str, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("enter");
     cx.simulate_input(text);
-    cx.simulate_keystrokes("escape enter");
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
 }
 
@@ -177,7 +173,7 @@ async fn test_stages_edits_and_saves_them_after_review(cx: &mut TestAppContext) 
     let results = open_results(&view, &workspace, SELECT_USERS, cx).await;
 
     cx.simulate_keystrokes("j l");
-    edit_cell(&workspace, "Eve", cx);
+    edit_cell("Eve", cx);
     assert_eq!(shown(&results, cx), ["0\tAda", "1\tEve"]);
     assert_eq!(change_count(&results, cx), 1);
 
@@ -189,9 +185,9 @@ async fn test_stages_edits_and_saves_them_after_review(cx: &mut TestAppContext) 
 
     // Setting the value that the database has unstages the cell.
     cx.simulate_keystrokes("j l");
-    edit_cell(&workspace, "Bob", cx);
+    edit_cell("Bob", cx);
     assert_eq!(change_count(&results, cx), 0);
-    edit_cell(&workspace, "Eve", cx);
+    edit_cell("Eve", cx);
 
     let update = ["UPDATE \"users\" SET \"name\" = 'Eve' WHERE \"id\" = '1';"];
     cx.simulate_keystrokes(": w enter");
@@ -276,7 +272,7 @@ async fn test_inserts_duplicates_and_deletes_rows(cx: &mut TestAppContext) {
         ["0\tAda", "1\tBob", "DEFAULT\tDEFAULT"]
     );
     cx.simulate_keystrokes("shift-g l");
-    edit_cell(&workspace, "Cy", cx);
+    edit_cell("Cy", cx);
     assert_eq!(shown(&results, cx)[2], "DEFAULT\tCy");
 
     cx.simulate_keystrokes("g g 0 y p");
@@ -333,9 +329,9 @@ async fn test_adds_the_first_row_of_an_empty_table(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("o");
     assert_eq!(shown(&results, cx), ["DEFAULT\tDEFAULT"]);
-    edit_cell(&workspace, "7", cx);
+    edit_cell("7", cx);
     cx.simulate_keystrokes("l");
-    edit_cell(&workspace, "Dee", cx);
+    edit_cell("Dee", cx);
     cx.simulate_keystrokes("ctrl-s");
     wait_for_review(&workspace, cx);
     cx.simulate_keystrokes("enter");
@@ -366,16 +362,11 @@ async fn test_confirming_an_untouched_cell_changes_nothing(cx: &mut TestAppConte
     let results = open_results(&view, &workspace, "SELECT * FROM notes", cx).await;
 
     cx.simulate_keystrokes("g g 0 l i");
-    wait_until(cx, "the cell editor", |cx| {
-        workspace.read_with(cx, |workspace, cx| {
-            workspace.active_modal::<CellEditor>(cx).is_some()
-        })
-    });
+    cx.run_until_parked();
+    results.read_with(cx, |results, _| assert!(results.cell_input.is_some()));
     cx.simulate_keystrokes("enter");
-    wait_for_task(&results, cx);
-    workspace.read_with(cx, |workspace, cx| {
-        assert!(workspace.active_modal::<CellEditor>(cx).is_none());
-    });
+    cx.run_until_parked();
+    results.read_with(cx, |results, _| assert!(results.cell_input.is_none()));
     assert_eq!(change_count(&results, cx), 0);
 }
 
@@ -404,7 +395,7 @@ async fn test_edits_the_row_that_a_sorted_grid_shows(cx: &mut TestAppContext) {
         ["1\tBob", "0\tAda", "DEFAULT\tDEFAULT"]
     );
     cx.simulate_keystrokes("u g g l");
-    edit_cell(&workspace, "Robert", cx);
+    edit_cell("Robert", cx);
     cx.simulate_keystrokes("ctrl-s");
     wait_for_review(&workspace, cx);
     cx.simulate_keystrokes("enter");

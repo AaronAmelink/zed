@@ -10,7 +10,8 @@ use std::{
 
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
-    BackgroundExecutor, DismissEvent, ElementId, Entity, Focusable, ForegroundExecutor, Task,
+    BackgroundExecutor, DismissEvent, ElementId, Entity, Focusable, ForegroundExecutor,
+    MouseButton, MouseDownEvent, Task,
 };
 use picker::{Picker, PickerDelegate};
 use ui::{
@@ -19,8 +20,8 @@ use ui::{
 };
 
 use crate::{
-    TableView,
-    renderer::table_cell::with_copy_on_right_click,
+    TableView, TableViewEvent,
+    renderer::table_cell::{with_copy_on_right_click, with_lines_tooltip},
     settings::FilterSortOrder,
     table_data_engine::{
         filtering_by_column::{FilterEntry, FilterEntryState},
@@ -564,6 +565,19 @@ impl TableView {
         };
         h_flex()
             .group(group_name.clone())
+            .debug_selector(move || format!("table-header-{}", col_idx.get()))
+            .when(self.has_custom_mouse_actions, |header| {
+                header.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(TableViewEvent::HeaderRightClicked {
+                            column: col_idx.get(),
+                            position: event.position,
+                        });
+                    }),
+                )
+            })
             .relative()
             .overflow_hidden()
             .w_full()
@@ -587,11 +601,20 @@ impl TableView {
                     Cow::Borrowed(_) => header_text.clone(),
                     Cow::Owned(replaced) => SharedString::from(replaced),
                 };
-                with_copy_on_right_click(
-                    header_text_cell,
-                    header_text,
-                    "Right click to copy column name",
-                )
+                if self.has_custom_mouse_actions {
+                    let lines = self
+                        .header_tooltips
+                        .get(col_idx.get())
+                        .cloned()
+                        .unwrap_or_else(|| vec![header_text.clone()]);
+                    with_lines_tooltip(header_text_cell, lines)
+                } else {
+                    with_copy_on_right_click(
+                        header_text_cell,
+                        header_text,
+                        "Right click to copy column name",
+                    )
+                }
                 .child(displayed_header)
             })
             .child(

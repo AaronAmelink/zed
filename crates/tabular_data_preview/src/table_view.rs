@@ -30,6 +30,11 @@ use crate::{
     types::{AnyColumn, DataCellId, DataRow, DisplayRow, LineNumber, TableCell, TableLikeContent},
 };
 
+mod column_widths;
+mod interaction;
+
+pub use interaction::TableViewEvent;
+
 /// A way to set a row or cell apart from the others.
 #[cfg(any(test, feature = "test-support"))]
 use crate::table_data_engine::sorting_by_column::{AppliedSorting, SortDirection};
@@ -150,6 +155,14 @@ pub struct TableView {
     pub(crate) selection: Option<CellSelection>,
     selection_enabled: bool,
     pub(crate) highlights: Highlights,
+    fits_initial_widths: bool,
+    needs_width_fit: bool,
+    /// A column that is wider while a cell of it holds a view, and its width before that.
+    widened_column: Option<(usize, Pixels)>,
+    pub(crate) has_custom_mouse_actions: bool,
+    pub(crate) header_tooltips: Vec<Vec<SharedString>>,
+    pub(crate) embedded_cell: Option<interaction::EmbeddedCell>,
+    is_selecting_rows: bool,
 }
 
 impl TableView {
@@ -183,6 +196,13 @@ impl TableView {
             selection: None,
             selection_enabled: cfg!(any(test, debug_assertions)),
             highlights: Highlights::default(),
+            fits_initial_widths: false,
+            needs_width_fit: false,
+            widened_column: None,
+            has_custom_mouse_actions: false,
+            header_tooltips: Vec::new(),
+            embedded_cell: None,
+            is_selecting_rows: false,
         }
     }
 
@@ -485,6 +505,8 @@ impl TableView {
         self.list_state
             .reset_with_uniform_height(0, self.row_height + px(1.0));
         self.sync_column_widths(cx);
+        self.needs_width_fit = self.fits_initial_widths;
+        self.widened_column = None;
         self.is_loading = false;
         self.apply_filter_sort(cx);
     }
@@ -503,7 +525,8 @@ impl TableView {
         let mut widths: Vec<AbsoluteLength> = vec![AbsoluteLength::Pixels(px(150.)); cols];
         widths[0] = AbsoluteLength::Pixels(px(line_number_width));
 
-        let mut resize_behaviors = vec![TableResizeBehavior::Resizable; cols];
+        let mut resize_behaviors =
+            vec![TableResizeBehavior::MinSize(column_widths::MIN_COLUMN_REMS); cols];
         resize_behaviors[0] = TableResizeBehavior::None;
 
         self.column_widths.update(cx, |state, _cx| {
@@ -683,6 +706,15 @@ impl TableView {
         }
 
         self.focus_handle.focus(window, cx);
+        // Otherwise the table's scroll container takes the focus after this.
+        window.prevent_default();
+        self.is_selecting_rows = false;
+        if self.has_custom_mouse_actions && event.click_count == 2 {
+            cx.emit(TableViewEvent::CellDoubleClicked {
+                row: cell.row.0,
+                column: cell.col.0,
+            });
+        }
         let anchor = if event.modifiers.shift {
             self.selection.map(|sel| sel.anchor).unwrap_or(cell)
         } else {
@@ -693,7 +725,15 @@ impl TableView {
     }
 
     pub(crate) fn handle_cell_mouse_move(&mut self, cell: DataCellId, cx: &mut Context<Self>) {
-        if !self.is_selection_enabled() {
+        // Dragging a column divider passes over cells.
+        if !self.is_selection_enabled() || cx.has_active_drag() {
+            return;
+        }
+        if self.is_selecting_rows {
+            cx.emit(TableViewEvent::RowNumberClicked {
+                row: cell.row.0,
+                shift: true,
+            });
             return;
         }
 

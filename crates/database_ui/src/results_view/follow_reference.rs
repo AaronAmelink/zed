@@ -57,8 +57,11 @@ impl ResultsView {
             };
             match query {
                 Ok(Some(query)) => {
+                    let results_id = this.entity_id();
                     query_view
-                        .update_in(cx, |view, window, cx| view.run(query, window, cx))
+                        .update_in(cx, |view, window, cx| {
+                            view.run_from(results_id, query, window, cx)
+                        })
                         .log_err();
                 }
                 Ok(None) => {

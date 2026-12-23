@@ -115,19 +115,29 @@ impl StagedChanges {
         self.inserted.iter().map(|row| &row.values)
     }
 
-    /// Stages a value. `original` is what the result holds, or `None` for a new row.
-    pub fn set_cell(&mut self, row: usize, column: usize, value: Value, original: Option<&Value>) {
-        let Some(id) = self.row_id(row) else {
-            return;
-        };
-        let value = (original != Some(&value)).then_some(value);
-        if self.value(row, column) != value.as_ref() {
-            self.apply(vec![Operation::SetCell {
-                row: id,
-                column,
-                value,
-            }]);
-        }
+    /// Stages values as one step. `original` is what the result holds, or `None` for a new row.
+    pub fn set_cells<'a>(
+        &mut self,
+        cells: impl IntoIterator<Item = (usize, usize, Value, Option<&'a Value>)>,
+    ) {
+        let operations = cells
+            .into_iter()
+            .filter_map(|(row, column, value, original)| {
+                let id = self.row_id(row)?;
+                let value = (original != Some(&value)).then_some(value);
+                (self.value(row, column) != value.as_ref()).then_some(Operation::SetCell {
+                    row: id,
+                    column,
+                    value,
+                })
+            })
+            .collect();
+        self.apply(operations);
+    }
+
+    #[cfg(test)]
+    fn set_cell(&mut self, row: usize, column: usize, value: Value, original: Option<&Value>) {
+        self.set_cells([(row, column, value, original)]);
     }
 
     /// Stages a new row and returns its data index.

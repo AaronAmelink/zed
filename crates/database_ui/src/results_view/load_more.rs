@@ -3,12 +3,12 @@
 use std::{sync::Arc, time::Instant};
 
 use database_client::{MAX_QUERY_ROWS, QueryOutput, QuerySession, can_rerun};
-use gpui::{Context, Window};
+use gpui::{Context, PromptLevel, Window};
 use gpui_tokio::Tokio;
 use util::ResultExt as _;
 
 use super::{ResultsStatus, ResultsView, shared_rows, summary, table_contents, table_rows};
-use crate::{LoadMoreRows, query_history, staged_changes::StagedChanges};
+use crate::{LoadMoreRows, RefreshResults, query_history, staged_changes::StagedChanges};
 
 impl ResultsView {
     fn load_more_obstacle(&self) -> Option<&'static str> {
@@ -35,6 +35,7 @@ impl ResultsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_cell_input(window, cx);
         if self.is_occupied(cx) {
             return;
         }
@@ -42,16 +43,70 @@ impl ResultsView {
             self.report(obstacle, cx);
             return;
         }
+        let row_limit = self.row_limit + MAX_QUERY_ROWS;
+        self.reload(row_limit, "Loading more rows…", window, cx);
+    }
+
+    /// Runs the statement again and shows its rows in place of the current ones.
+    pub(super) fn refresh_results(
+        &mut self,
+        _: &RefreshResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_cell_input(window, cx);
+        if self.is_occupied(cx) {
+            return;
+        }
+        if !can_rerun(self.connection.kind, &self.statement) {
+            self.report(
+                "Only a single statement that just reads can be run again",
+                cx,
+            );
+            return;
+        }
+        if self.staged.is_empty() {
+            self.reload(self.row_limit, "Refreshing…", window, cx);
+            return;
+        }
+        let count = self.staged.change_count();
+        let noun = if count == 1 { "change" } else { "changes" };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Refreshing discards {count} unsaved {noun}"),
+            None,
+            &["Cancel", "Refresh"],
+            cx,
+        );
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let is_confirmed = answer.await == Ok(1);
+            this.update_in(cx, |this, window, cx| {
+                this.task = None;
+                if is_confirmed {
+                    this.reload(this.row_limit, "Refreshing…", window, cx);
+                }
+            })
+            .log_err();
+        }));
+    }
+
+    /// Staged changes are thrown away once the new rows have arrived.
+    fn reload(
+        &mut self,
+        row_limit: usize,
+        activity: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = if self.needs_own_session {
             Arc::new(QuerySession::default())
         } else {
             self.connection.session.session.clone()
         };
-        if let Err(error) = self.claim_session(session.clone(), "Loading more rows…", cx) {
+        if let Err(error) = self.claim_session(session.clone(), activity, cx) {
             self.report_error(&error, cx);
             return;
         }
-        let row_limit = self.row_limit + MAX_QUERY_ROWS;
         let client = self.connection.client.clone();
         let statement = self.statement.clone();
         let started_at = Instant::now();
@@ -101,6 +156,7 @@ impl ResultsView {
         self.truncated = output.truncated;
         self.is_size_limited = output.truncated && output.rows.len() < row_limit;
         self.row_limit = row_limit;
+        self.discard_staged(cx);
         self.rows = shared_rows(output.rows);
         self.document_ids = output.document_ids;
         self.staged = StagedChanges::new(self.rows.len());
@@ -108,13 +164,16 @@ impl ResultsView {
         // A result without rows may come without column names.
         if output.columns == self.columns || self.rows.is_empty() {
             let rows = table_rows(&self.rows, self.columns.len());
-            self.table
-                .update(cx, |table, cx| table.replace_rows(rows, cx));
+            self.table.update(cx, |table, cx| {
+                table.replace_rows(rows, cx);
+                table.ensure_selection(cx);
+            });
         } else {
             self.columns = output.columns;
             let contents = table_contents(&self.columns, &self.rows);
             self.table
                 .update(cx, |table, cx| table.set_contents(contents, cx));
+            self.load_column_details(cx);
         }
         self.status = ResultsStatus::Idle;
         cx.notify();

@@ -1,7 +1,7 @@
 //! Changes rows in the grid, without writing anything to the database.
 
-use anyhow::{Context as _, Result};
-use database_client::{DatabaseKind, ensure_editable, ensure_rows_editable};
+use anyhow::Context as _;
+use database_client::ensure_rows_editable;
 use gpui::{Context, PromptLevel, SharedString, Window};
 use gpui_tokio::Tokio;
 use tabular_data_preview::{Highlight, Highlights, types::TableCell};
@@ -11,83 +11,44 @@ use workspace::item::ItemEvent;
 
 use super::{ResultsView, cell_text};
 use crate::{
-    DeleteRows, DiscardChanges, DuplicateRow, EditCell, NewRow, RedoChange, UndoChange,
-    cell_editor::{CellEditor, CellValue},
+    DeleteRows, DiscardChanges, DuplicateRow, NewRow, RedoChange, UndoChange,
     staged_changes::{InsertedValues, StagedChanges, Value},
 };
 
 const UNSET_CELL_TEXT: &str = "DEFAULT";
 
 impl ResultsView {
-    pub(super) fn edit_cell(&mut self, _: &EditCell, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_occupied(cx) {
-            return;
-        }
-        let Some((row, column)) = self.table.read(cx).focused_cell() else {
-            return;
-        };
-        let Some(column_name) = self.columns.get(column) else {
-            return;
-        };
-        if let Err(error) = self.ensure_cell_editable(row, column, cx) {
-            self.report_error(&error.context("can't edit this cell"), cx);
-            return;
-        }
+    pub(super) fn stage_value(
+        &mut self,
+        row: usize,
+        column: usize,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.stage_values(vec![(row, column, value)], cx);
+    }
 
-        let title = SharedString::from(format!("Edit {column_name}"));
-        let current = self.current_value(row, column).flatten();
-        let workspace = self.workspace.clone();
-        self.task = Some(cx.spawn_in(window, async move |this, cx| {
-            let text = current.clone().unwrap_or_default();
-            let answer = CellEditor::ask(&workspace, title, text, cx)
-                .await
-                .log_err()
-                .flatten();
-            this.update(cx, |this, cx| {
-                this.task = None;
-                let value = match answer {
-                    // The editor turns every line ending into a plain newline.
-                    Some(CellValue::Text(text))
-                        if current.as_ref().is_some_and(|text| text.contains("\r\n")) =>
-                    {
-                        Some(text.replace('\n', "\r\n"))
-                    }
-                    Some(CellValue::Text(text)) => Some(text),
-                    Some(CellValue::Null) => None,
-                    None => return,
-                };
-                this.stage_value(row, column, value, cx);
+    /// Stages the values as one step that can be undone.
+    pub(super) fn stage_values(
+        &mut self,
+        values: Vec<(usize, usize, Value)>,
+        cx: &mut Context<Self>,
+    ) {
+        let originals = values
+            .iter()
+            .map(|(row, column, _)| {
+                self.rows
+                    .get(*row)
+                    .and_then(|cells| cells.get(*column))
+                    .map(|cell| cell.as_ref().map(|text| text.to_string()))
             })
-            .log_err();
-        }));
-        cx.notify();
-    }
-
-    fn ensure_cell_editable(&self, row: usize, column: usize, cx: &Context<Self>) -> Result<()> {
-        self.ensure_writable(cx)?;
-        anyhow::ensure!(
-            !self.staged.is_deleted(row),
-            "the row is staged for deletion; restore it first"
+            .collect::<Vec<_>>();
+        self.staged.set_cells(
+            values
+                .into_iter()
+                .zip(&originals)
+                .map(|((row, column, value), original)| (row, column, value, original.as_ref())),
         );
-        let kind = self.connection.kind;
-        // A new document may be given the `_id` that an existing one can't change.
-        let is_new_id = kind == DatabaseKind::Mongo
-            && self.staged.is_inserted(row)
-            && self.columns.get(column).is_some_and(|name| name == "_id");
-        if is_new_id {
-            ensure_rows_editable(kind, &self.statement, &self.columns)
-        } else {
-            ensure_editable(kind, &self.statement, &self.columns, column)
-        }
-    }
-
-    fn stage_value(&mut self, row: usize, column: usize, value: Value, cx: &mut Context<Self>) {
-        let original = self
-            .rows
-            .get(row)
-            .and_then(|cells| cells.get(column))
-            .map(|cell| cell.as_ref().map(|text| text.to_string()));
-        self.staged.set_cell(row, column, value, original.as_ref());
         self.sync_table(cx);
     }
 
@@ -109,6 +70,7 @@ impl ResultsView {
     }
 
     pub(super) fn new_row(&mut self, _: &NewRow, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_cell_input(window, cx);
         if self.can_change_rows(cx) {
             self.insert_row(InsertedValues::new(), 0, window, cx);
         }
@@ -139,6 +101,7 @@ impl ResultsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_cell_input(window, cx);
         if !self.can_change_rows(cx) {
             return;
         }
@@ -180,20 +143,17 @@ impl ResultsView {
         }));
     }
 
-    pub(super) fn delete_rows(&mut self, _: &DeleteRows, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn delete_rows(
+        &mut self,
+        _: &DeleteRows,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_cell_input(window, cx);
         if !self.can_change_rows(cx) {
             return;
         }
-        let table = self.table.read(cx);
-        let rows = if self.is_visual_mode {
-            table.selected_rows()
-        } else {
-            table
-                .focused_cell()
-                .map(|(row, _)| row)
-                .into_iter()
-                .collect()
-        };
+        let rows = self.table.read(cx).selected_rows();
         if self.is_visual_mode {
             self.leave_visual_mode(cx);
         }
@@ -201,7 +161,13 @@ impl ResultsView {
         self.sync_table(cx);
     }
 
-    pub(super) fn undo_change(&mut self, _: &UndoChange, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn undo_change(
+        &mut self,
+        _: &UndoChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_cell_input(window, cx);
         if self.is_occupied(cx) {
             return;
         }
@@ -212,7 +178,13 @@ impl ResultsView {
         }
     }
 
-    pub(super) fn redo_change(&mut self, _: &RedoChange, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn redo_change(
+        &mut self,
+        _: &RedoChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_cell_input(window, cx);
         if self.is_occupied(cx) {
             return;
         }
@@ -229,6 +201,7 @@ impl ResultsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_cell_input(window, cx);
         if self.is_occupied(cx) || self.staged.is_empty() {
             return;
         }
