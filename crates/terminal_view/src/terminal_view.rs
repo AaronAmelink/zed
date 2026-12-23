@@ -1,4 +1,5 @@
 pub mod claude_code;
+mod claude_launch;
 mod claude_quick_prompt;
 pub mod floating_terminal;
 mod persistence;

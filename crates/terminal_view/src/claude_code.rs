@@ -18,8 +18,8 @@ use workspace::{
 };
 use zed_actions::claude_code::InsertReference;
 
-const CLAUDE_CODE_LABEL: &str = "Claude Code";
-const CLAUDE_CODE_COMMAND: &str = "claude";
+pub(crate) const CLAUDE_CODE_LABEL: &str = "Claude Code";
+pub(crate) const CLAUDE_CODE_COMMAND: &str = "claude";
 const WORKING_WINDOW: Duration = Duration::from_millis(1500);
 
 pub(crate) fn init(cx: &mut App) {
@@ -74,12 +74,15 @@ pub fn format_reference(path: &str, start_line: Option<u32>, end_line: Option<u3
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Detection {
+pub(crate) enum Detection {
+    /// Only the title says so, and a shell keeps it after Claude Code has exited:
+    /// nothing may be submitted to such a terminal.
+    TitleGlyph,
     ForegroundProcess,
     Task,
 }
 
-fn is_claude_code_command_word(word: &str) -> bool {
+pub(crate) fn is_claude_code_command_word(word: &str) -> bool {
     let word = word.trim_matches(|character| character == '\'' || character == '"');
     Path::new(word)
         .file_name()
@@ -107,15 +110,30 @@ fn task_matches(task: &SpawnInTerminal) -> bool {
             .any(is_claude_code_command_word)
 }
 
+/// Claude Code titles its terminal with a braille spinner while it works and
+/// with a star glyph when idle, followed by the name of the session.
+fn has_claude_code_title(title: &str) -> bool {
+    let mut characters = title.chars();
+    matches!(
+        characters.next(),
+        Some('\u{2733}' | '\u{2800}'..='\u{28FF}')
+    ) && !characters.as_str().trim().is_empty()
+}
+
 fn detect(terminal: &Terminal) -> Option<Detection> {
-    if let Some(task) = terminal.task()
-        && task.status == TaskStatus::Running
-        && task_matches(&task.spawned_task)
-    {
-        return Some(Detection::Task);
+    if let Some(task) = terminal.task() {
+        // An ended task keeps its last title, but has nothing left to type into.
+        if task.status != TaskStatus::Running {
+            return None;
+        }
+        if task_matches(&task.spawned_task) {
+            return Some(Detection::Task);
+        }
     }
-    (terminal.foreground_process_command_name().as_deref() == Some(CLAUDE_CODE_COMMAND))
-        .then_some(Detection::ForegroundProcess)
+    if terminal.foreground_process_command_name().as_deref() == Some(CLAUDE_CODE_COMMAND) {
+        return Some(Detection::ForegroundProcess);
+    }
+    has_claude_code_title(&terminal.breadcrumb_text).then_some(Detection::TitleGlyph)
 }
 
 /// Prefers task-spawned terminals over ones that merely run `claude`, then the
@@ -129,11 +147,18 @@ fn pick_best<T>(candidates: impl Iterator<Item = (T, Detection, u64)>) -> Option
 /// Finds the Claude Code terminal of a workspace, wherever it lives: a center
 /// pane, the terminal panel or the floating overlay.
 pub fn find_claude_code_terminal(workspace: &Workspace, cx: &App) -> Option<Entity<TerminalView>> {
+    detect_claude_code_terminal(workspace, cx).map(|(view, _)| view)
+}
+
+pub(crate) fn detect_claude_code_terminal(
+    workspace: &Workspace,
+    cx: &App,
+) -> Option<(Entity<TerminalView>, Detection)> {
     let monitor = ClaudeCodeMonitor::try_global(cx)?;
     monitor.read(cx).best_for(&workspace.weak_handle(), cx)
 }
 
-fn reveal_terminal(
+pub(crate) fn reveal_terminal(
     workspace: &mut Workspace,
     view: &Entity<TerminalView>,
     window: &mut Window,
@@ -161,7 +186,19 @@ fn reveal_terminal(
     }
 }
 
-fn type_into_terminal(view: &Entity<TerminalView>, text: &str, cx: &mut App) -> bool {
+/// Keeps pasted text from running anything by itself, with or without bracketed
+/// paste: line breaks become spaces and other control characters are dropped.
+pub(crate) fn without_control_characters(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter_map(|character| match character {
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some(' '),
+            character => (!character.is_control()).then_some(character),
+        })
+        .collect()
+}
+
+pub(crate) fn type_into_terminal(view: &Entity<TerminalView>, text: &str, cx: &mut App) -> bool {
     view.update(cx, |view, cx| {
         if view.read_only {
             return false;
@@ -181,7 +218,11 @@ fn insert_reference(
     let Some(view) = find_claude_code_terminal(workspace, cx) else {
         return;
     };
-    let text = format_reference(&action.path, action.start_line, action.end_line);
+    let text = without_control_characters(&format_reference(
+        &action.path,
+        action.start_line,
+        action.end_line,
+    ));
     if type_into_terminal(&view, &text, cx) {
         reveal_terminal(workspace, &view, window, cx);
     }
@@ -194,9 +235,7 @@ enum ClaudeState {
     Idle,
 }
 
-/// Claude Code titles its terminal with a braille spinner while it works and
-/// with a star glyph when idle. Without such a title, recent output counts as
-/// working.
+/// Without a title from Claude Code, recent output counts as working.
 fn derive_state(needs_attention: bool, title: &str, recent_output: bool) -> ClaudeState {
     if needs_attention {
         return ClaudeState::NeedsAttention;
@@ -341,7 +380,7 @@ impl ClaudeCodeMonitor {
         &self,
         workspace: &WeakEntity<Workspace>,
         cx: &App,
-    ) -> Option<Entity<TerminalView>> {
+    ) -> Option<(Entity<TerminalView>, Detection)> {
         pick_best(self.sessions.iter().filter_map(|session| {
             let view = session.view.upgrade()?;
             let detection = {
@@ -351,7 +390,7 @@ impl ClaudeCodeMonitor {
                 }
                 detect(view.terminal.read(cx))?
             };
-            Some((view, detection, session.last_focused))
+            Some(((view, detection), detection, session.last_focused))
         }))
     }
 
@@ -389,7 +428,7 @@ impl ClaudeStatusSegment {
     fn segment(&self, cx: &App) -> Option<StatuslineSegment> {
         let monitor = ClaudeCodeMonitor::try_global(cx)?;
         let monitor = monitor.read(cx);
-        let view = monitor.best_for(&self.workspace, cx)?;
+        let (view, _) = monitor.best_for(&self.workspace, cx)?;
         let (text, tone) = describe(monitor.state_of(&view, cx));
         let workspace = self.workspace.clone();
         Some(
@@ -488,6 +527,43 @@ mod tests {
     }
 
     #[test]
+    fn test_claude_code_title() {
+        assert!(has_claude_code_title("\u{2733} Fix the tests"));
+        assert!(has_claude_code_title("\u{2802} Fix the tests"));
+        assert!(!has_claude_code_title("\u{2733}"));
+        assert!(!has_claude_code_title("\u{2802}  "));
+        assert!(!has_claude_code_title("Fix the tests \u{2733}"));
+        assert!(!has_claude_code_title(""));
+    }
+
+    #[gpui::test]
+    async fn test_finds_terminal_by_claude_code_title(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (project, workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, view) =
+            add_display_only_terminal(&project, window_handle, false, false, cx);
+        let found = |cx: &mut TestAppContext| {
+            cx.read(|cx| find_claude_code_terminal(workspace.read(cx), cx))
+        };
+        assert_eq!(found(cx), None);
+
+        terminal.update(cx, |terminal, _| {
+            terminal.breadcrumb_text = "\u{2733} Fix the tests".into();
+        });
+        assert_eq!(found(cx), Some(view.clone()));
+        let detected = cx.read(|cx| detect_claude_code_terminal(workspace.read(cx), cx));
+        assert_eq!(detected, Some((view, Detection::TitleGlyph)));
+    }
+
+    #[test]
+    fn test_without_control_characters() {
+        assert_eq!(
+            without_control_characters("a\r\nb\nc\rd\u{2028}e\tf\u{1b}[201~g\u{3}\u{7f}\u{9b} ü"),
+            "a b c d ef[201~g ü"
+        );
+    }
+
+    #[test]
     fn test_derive_state() {
         assert_eq!(derive_state(true, "\u{2802} work", true), ClaudeState::NeedsAttention);
         assert_eq!(derive_state(false, "\u{2802} work", false), ClaudeState::Working);
@@ -500,9 +576,12 @@ mod tests {
     async fn test_bell_needs_attention_until_focused(cx: &mut TestAppContext) {
         cx.update(init);
         let (project, _workspace, window_handle) = init_test_with_window(cx).await;
-        let (_pane, terminal, view) =
+        let (pane, terminal, view) =
             add_display_only_terminal(&project, window_handle, false, false, cx);
+        // A focused terminal ignores the bell, so another one takes its place.
+        add_display_only_terminal(&project, window_handle, true, false, cx);
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
         let monitor = cx.update(|_, cx| ClaudeCodeMonitor::global(cx));
         let state = |cx: &mut VisualTestContext| {
             cx.update(|_, cx| monitor.read(cx).state_of(&view, cx))
@@ -514,7 +593,9 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(state(&mut cx), ClaudeState::NeedsAttention);
 
-        cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| pane.activate_item(0, true, true, window, cx))
+        });
         cx.run_until_parked();
         assert_eq!(state(&mut cx), ClaudeState::Idle);
     }
