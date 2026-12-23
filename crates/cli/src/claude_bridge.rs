@@ -5,11 +5,12 @@ use cli::{
 };
 use std::{
     ffi::OsString,
-    io::{self, BufRead as _, Read as _, Write as _},
+    io::{self, BufRead as _, IsTerminal as _, Read as _, Write as _},
     net::{TcpStream, ToSocketAddrs as _},
     time::Duration,
 };
 
+#[derive(Debug, PartialEq, Eq)]
 struct BridgeEndpoint {
     address: String,
     token: String,
@@ -18,26 +19,63 @@ struct BridgeEndpoint {
 const HOOK_TIMEOUT: Duration = Duration::from_secs(4);
 const OPEN_LOCATIONS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Handles `hook` and `open-locations` when the process runs inside a Zed
-/// terminal. Returns the exit code, or `None` to let the regular CLI run.
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    Hook(BridgeEndpoint),
+    OpenLocations(BridgeEndpoint),
+    NotConnected { exit_code: i32 },
+    RegularCli,
+}
+
+/// Handles `hook` and `open-locations`. Returns the exit code, or `None` to let
+/// the regular CLI run.
 pub fn run_if_invoked() -> Option<i32> {
     let mut arguments = std::env::args_os().skip(1);
     let subcommand = arguments.next()?;
-    let endpoint = BridgeEndpoint {
-        address: std::env::var(CLAUDE_BRIDGE_ADDRESS_ENV_VAR_NAME).ok()?,
-        token: std::env::var(CLAUDE_BRIDGE_TOKEN_ENV_VAR_NAME).ok()?,
-    };
+    let arguments = arguments.collect::<Vec<_>>();
+    let endpoint = std::env::var(CLAUDE_BRIDGE_ADDRESS_ENV_VAR_NAME)
+        .ok()
+        .zip(std::env::var(CLAUDE_BRIDGE_TOKEN_ENV_VAR_NAME).ok())
+        .map(|(address, token)| BridgeEndpoint { address, token });
     let project_id = std::env::var(CLAUDE_BRIDGE_PROJECT_ENV_VAR_NAME)
         .ok()
         .and_then(|value| value.parse::<u64>().ok());
-    match subcommand.to_str()? {
-        "hook" => Some(run_hook(&endpoint, project_id)),
-        "open-locations" => Some(run_open_locations(
-            &endpoint,
-            project_id,
-            arguments.collect(),
-        )),
-        _ => None,
+    match classify_invocation(
+        subcommand.to_str()?,
+        !arguments.is_empty(),
+        endpoint,
+        io::stdin().is_terminal(),
+    ) {
+        Invocation::Hook(endpoint) => Some(run_hook(&endpoint, project_id)),
+        Invocation::OpenLocations(endpoint) => {
+            Some(run_open_locations(&endpoint, project_id, arguments))
+        }
+        Invocation::NotConnected { exit_code } => {
+            eprintln!(
+                "zed: not connected to a Zed terminal ({CLAUDE_BRIDGE_ADDRESS_ENV_VAR_NAME} is not set)"
+            );
+            Some(exit_code)
+        }
+        Invocation::RegularCli => None,
+    }
+}
+
+fn classify_invocation(
+    subcommand: &str,
+    has_further_arguments: bool,
+    endpoint: Option<BridgeEndpoint>,
+    stdin_is_terminal: bool,
+) -> Invocation {
+    match (subcommand, endpoint) {
+        ("hook", Some(endpoint)) => Invocation::Hook(endpoint),
+        ("open-locations", Some(endpoint)) => Invocation::OpenLocations(endpoint),
+        ("open-locations", None) => Invocation::NotConnected { exit_code: 1 },
+        // A lone `hook` with piped input is Claude Code running the hook outside
+        // Zed; anything else may be someone opening a file called "hook".
+        ("hook", None) if !has_further_arguments && !stdin_is_terminal => {
+            Invocation::NotConnected { exit_code: 0 }
+        }
+        _ => Invocation::RegularCli,
     }
 }
 
@@ -189,6 +227,62 @@ mod tests {
 
     fn arguments(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    fn endpoint() -> BridgeEndpoint {
+        BridgeEndpoint {
+            address: "127.0.0.1:4000".to_string(),
+            token: "secret".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_classify_invocation_inside_a_zed_terminal() {
+        assert_eq!(
+            classify_invocation("hook", false, Some(endpoint()), false),
+            Invocation::Hook(endpoint())
+        );
+        assert_eq!(
+            classify_invocation("open-locations", true, Some(endpoint()), true),
+            Invocation::OpenLocations(endpoint())
+        );
+        assert_eq!(
+            classify_invocation("a.rs", false, Some(endpoint()), true),
+            Invocation::RegularCli
+        );
+    }
+
+    #[test]
+    fn test_classify_invocation_outside_a_zed_terminal() {
+        for (has_further_arguments, stdin_is_terminal) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            assert_eq!(
+                classify_invocation(
+                    "open-locations",
+                    has_further_arguments,
+                    None,
+                    stdin_is_terminal
+                ),
+                Invocation::NotConnected { exit_code: 1 }
+            );
+        }
+        assert_eq!(
+            classify_invocation("hook", false, None, false),
+            Invocation::NotConnected { exit_code: 0 }
+        );
+        assert_eq!(
+            classify_invocation("hook", false, None, true),
+            Invocation::RegularCli
+        );
+        assert_eq!(
+            classify_invocation("hook", true, None, false),
+            Invocation::RegularCli
+        );
+        assert_eq!(
+            classify_invocation("a.rs", false, None, false),
+            Invocation::RegularCli
+        );
     }
 
     #[test]

@@ -1671,6 +1671,14 @@ mod tests {
             Some("/home/me")
         );
         assert_eq!(wsl_unc_path_to_linux(r"\\wsl.localhost\Ubuntu").as_deref(), Some("/"));
+        assert_eq!(
+            wsl_unc_path_to_linux("\\\\wsl$\\Ubuntu\\").as_deref(),
+            Some("/")
+        );
+        assert_eq!(
+            wsl_unc_path_to_linux("\\\\wsl$\\Ubuntu\\home\\me\\proj\\src\\").as_deref(),
+            Some("/home/me/proj/src")
+        );
         assert_eq!(wsl_unc_path_to_linux(r"C:\Users\me"), None);
         assert_eq!(wsl_unc_path_to_linux("/home/me"), None);
     }

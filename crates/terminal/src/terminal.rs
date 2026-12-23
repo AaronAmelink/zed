@@ -688,8 +688,14 @@ pub enum ClaudeBridgeTerminal {
     WslRemote,
 }
 
-const CLAUDE_BRIDGE_ENVIRONMENT_NAMES: [&str; 4] = [
-    "ZED_CUSTOM_CLAUDE",
+const LOCAL_WSLENV_ENTRIES: [&str; 4] = [
+    "ZED_CUSTOM_CLAUDE/p",
+    "ZED_CUSTOM_CLAUDE_ADDRESS",
+    "ZED_CUSTOM_CLAUDE_TOKEN",
+    "ZED_CUSTOM_CLAUDE_PROJECT",
+];
+
+const WSL_REMOTE_WSLENV_ENTRIES: [&str; 3] = [
     "ZED_CUSTOM_CLAUDE_ADDRESS",
     "ZED_CUSTOM_CLAUDE_TOKEN",
     "ZED_CUSTOM_CLAUDE_PROJECT",
@@ -752,31 +758,33 @@ fn apply_claude_bridge_env(
     );
     env.insert("ZED_CUSTOM_CLAUDE_PROJECT".to_string(), project_id.to_string());
 
-    // A `wsl.exe` shell in a Windows terminal only sees Windows variables that
-    // WSLENV lists. The executable is flagged `/p` so WSL converts the Windows
-    // path to its /mnt form.
-    if terminal == ClaudeBridgeTerminal::Local && host_is_windows {
-        let mut entries = inherited_wslenv
-            .unwrap_or_default()
-            .split(':')
-            .filter(|entry| !entry.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        for name in CLAUDE_BRIDGE_ENVIRONMENT_NAMES {
-            let flagged = if name == "ZED_CUSTOM_CLAUDE" {
-                format!("{name}/p")
-            } else {
-                name.to_string()
-            };
-            let already_listed = entries
-                .iter()
-                .any(|entry| entry.split('/').next() == Some(name));
-            if !already_listed {
-                entries.push(flagged);
-            }
+    // Windows and WSL only pass each other the variables that WSLENV lists. A
+    // local Windows terminal may run `wsl.exe`, so its executable is flagged
+    // `/p` to be converted to the /mnt form. A WSL remote shell already has that
+    // form and only needs the rest to reach `zed.exe`.
+    let wslenv_additions: &[&str] = match terminal {
+        ClaudeBridgeTerminal::Local if host_is_windows => &LOCAL_WSLENV_ENTRIES,
+        ClaudeBridgeTerminal::Local => return,
+        ClaudeBridgeTerminal::WslRemote => &WSL_REMOTE_WSLENV_ENTRIES,
+    };
+    env.insert(
+        "WSLENV".to_string(),
+        extend_wslenv(inherited_wslenv.unwrap_or_default(), wslenv_additions),
+    );
+}
+
+fn extend_wslenv(inherited: &str, additions: &[&str]) -> String {
+    let mut entries = inherited
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>();
+    for addition in additions {
+        let name = addition.split('/').next();
+        if !entries.iter().any(|entry| entry.split('/').next() == name) {
+            entries.push(addition);
         }
-        env.insert("WSLENV".to_string(), entries.join(":"));
     }
+    entries.join(":")
 }
 
 ///Upward flowing events, for changing the title and such
@@ -3886,7 +3894,31 @@ mod tests {
             Some("127.0.0.1:4000")
         );
         assert_eq!(env.get("ZED_CUSTOM_CLAUDE_PROJECT").map(String::as_str), Some("7"));
-        assert!(!env.contains_key("WSLENV"));
+        assert_eq!(
+            env.get("WSLENV").map(String::as_str),
+            Some(
+                "FOO/p:ZED_CUSTOM_CLAUDE_ADDRESS:ZED_CUSTOM_CLAUDE_TOKEN:ZED_CUSTOM_CLAUDE_PROJECT"
+            )
+        );
+    }
+
+    #[test]
+    fn test_claude_bridge_env_does_not_repeat_wslenv_entries_for_wsl_remote() {
+        let mut env = HashMap::default();
+        apply_claude_bridge_env(
+            &mut env,
+            &bridge_environment(),
+            7,
+            ClaudeBridgeTerminal::WslRemote,
+            true,
+            Some("ZED_CUSTOM_CLAUDE_TOKEN/u::BAR"),
+        );
+        assert_eq!(
+            env.get("WSLENV").map(String::as_str),
+            Some(
+                "ZED_CUSTOM_CLAUDE_TOKEN/u:BAR:ZED_CUSTOM_CLAUDE_ADDRESS:ZED_CUSTOM_CLAUDE_PROJECT"
+            )
+        );
     }
 
     #[test]
