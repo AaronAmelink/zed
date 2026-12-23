@@ -2,9 +2,11 @@
 
 # This fork
 
-This is a personal fork of Zed (`origin` = AaronAmelink/zed), periodically rebased on upstream `zed-industries/zed`. The rules in `AGENTS.md` are upstream's and still apply; the notes below are fork-specific.
+This is a personal fork of Zed (`AaronAmelink/zed`), periodically rebased on upstream `zed-industries/zed`. The rules in `AGENTS.md` are upstream's and still apply; the notes below are fork-specific.
 
 ## Fork features and where they live
+
+`FORK_CHANGES.md` has the full list with settings, actions, keys and upstream hooks.
 
 - Shared tab bar (`tab_bar.shared`, `workspace::CloseSplit`): `crates/workspace/src/shared_tabs.rs`, hooks in `pane.rs` / `workspace.rs`
 - Lualine-style status line: `crates/vim/src/statusline.rs`, `crates/vim/src/mode_indicator.rs`
@@ -15,6 +17,16 @@ This is a personal fork of Zed (`origin` = AaronAmelink/zed), periodically rebas
 - `g @` operator (Claude Code terminal, else agent panel): `crates/vim/src/normal/send_to_agent.rs`, `crates/terminal_view/src/claude_code.rs`
 - Agent review keys and cross-file hunk navigation: `crates/agent_ui/src/agent_diff.rs`, `assets/keymaps/vim.json`
 - Tab markers for unreviewed edits: `crates/workspace/src/pending_edits.rs`, `crates/agent_ui/src/pending_edit_marker.rs`
+- Flash jump: `crates/vim/src/flash.rs`
+- Marks in the gutter (`vim.show_marks_in_gutter`, `m l`): `crates/vim/src/mark_gutter.rs`, `crates/editor/src/element/gutter_labels.rs`
+- Register list and recent yanks: `crates/vim/src/register_list.rs`, `crates/vim/src/register_history.rs`
+- File slots: `crates/file_slots/`
+- Folder editor: `crates/folder_editor/`
+- Database client: `crates/database_client/`, `crates/database_ui/`, keychain storage in `crates/zed_credentials_provider/src/database_credentials.rs`
+- Claude Code session board, notifications and background start: `crates/terminal_view/src/claude_board.rs`, `claude_sessions.rs`, `claude_session_store.rs`, `claude_launch.rs`, `claude_notifications.rs`
+- One Dark Pro theme: `assets/themes/one_dark_pro/`
+- Project panel branch header: `crates/project_panel/src/project_panel.rs`
+- Bundled Linux remote server: `crates/remote/src/transport.rs`, `script/bundle-mac`, `script/bundle-windows.ps1`
 - Keybinding usage tracking (`zed::OpenKeybindingUsage`): `crates/zed/src/zed/keybinding_usage.rs`
 - `open_locations` agent tool: `crates/agent/src/tools/open_locations_tool.rs`, `crates/agent_ui/src/open_locations.rs`
 - Claude Code bridge (loopback TCP listener with a per-process token on all platforms; terminal env `ZED_CUSTOM_CLAUDE`, `ZED_CUSTOM_CLAUDE_ADDRESS`, `ZED_CUSTOM_CLAUDE_TOKEN`, `ZED_CUSTOM_CLAUDE_PROJECT`; `hook`/`open-locations` CLI subcommands, edit review, `claude_code::QuickPrompt`): `crates/cli/src/claude_bridge.rs`, `crates/zed/src/zed/claude_code_bridge.rs`, `crates/agent_ui/src/claude_code_review.rs`, `crates/terminal_view/src/claude_quick_prompt.rs` Env vars reach local terminals and WSL remote terminals with interop (explicit `/mnt/<drive>` CLI path); a Windows `wsl.exe` shell gets them through `WSLENV`. SSH/other remotes get none. The app maps `/mnt/<drive>/...` to `<DRIVE>:/...` for local projects (`terminal_path_to_project_path`); remote buffers are reloaded through `Project::reload_buffers`.
@@ -24,6 +36,7 @@ This is a personal fork of Zed (`origin` = AaronAmelink/zed), periodically rebas
 ## Keep upstream rebases cheap
 
 - Put new fork behavior in new files; keep edits to upstream files (`pane.rs`, `workspace.rs`, `zed.rs`, settings content) as small hook points.
+- Update `FORK_CHANGES.md` in the same commit whenever fork behaviour, settings, keys or upstream hooks change.
 - One commit per feature or fix. Don't bundle unrelated changes (UI, CI, themes, remote) into one commit.
 
 ## Verifying changes
