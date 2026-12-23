@@ -1630,6 +1630,7 @@
       "o": "claude_code::OpenSession",
       "l": "claude_code::OpenSession",
       "r": "claude_code::RefreshBoard",
+      "d d": "claude_code::CloseSession",
       "q": "pane::CloseActiveItem",
       "shift-h": "pane::ActivatePreviousItem",
       "shift-l": "pane::ActivateNextItem",

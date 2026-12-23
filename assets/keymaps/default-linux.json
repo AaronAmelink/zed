@@ -1857,6 +1857,7 @@
       "up": "menu::SelectPrevious",
       "down": "menu::SelectNext",
       "f5": "claude_code::RefreshBoard",
+      "delete": "claude_code::CloseSession",
     },
   },
   {

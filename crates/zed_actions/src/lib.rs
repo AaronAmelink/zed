@@ -940,7 +940,9 @@ pub mod claude_code {
             /// Asks Claude Code for its sessions again.
             RefreshBoard,
             /// Jumps to the selected Claude Code session.
-            OpenSession
+            OpenSession,
+            /// Closes the selected Claude Code session. Its conversation is kept.
+            CloseSession
         ]
     );
 

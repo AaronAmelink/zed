@@ -17,6 +17,8 @@ use util::path;
 pub(crate) struct FakeRunner {
     outcomes: RefCell<VecDeque<PollOutcome>>,
     calls: RefCell<Vec<(Host, Duration)>>,
+    removed: RefCell<Vec<String>>,
+    pub removal_error: RefCell<Option<String>>,
 }
 
 impl FakeRunner {
@@ -26,6 +28,10 @@ impl FakeRunner {
 
     pub fn calls(&self) -> Vec<(Host, Duration)> {
         self.calls.borrow().clone()
+    }
+
+    pub fn removed(&self) -> Vec<String> {
+        self.removed.borrow().clone()
     }
 }
 
@@ -40,6 +46,16 @@ pub(crate) fn init_store(cx: &mut TestAppContext) -> Rc<FakeRunner> {
                     runner.calls.borrow_mut().push((target.host, timeout));
                     let outcome = runner.outcomes.borrow_mut().pop_front();
                     Task::ready(outcome.unwrap_or(PollOutcome::Listed(Vec::new())))
+                }
+            });
+            store.remove_session = Rc::new({
+                let runner = runner.clone();
+                move |_, attach_id, _| {
+                    runner.removed.borrow_mut().push(attach_id);
+                    Task::ready(match runner.removal_error.borrow_mut().take() {
+                        Some(reason) => Err(anyhow!(reason)),
+                        None => Ok(()),
+                    })
                 }
             });
         });
@@ -146,6 +162,23 @@ fn test_interpret_output() {
             interpret_output(exit_code, "oops"),
             PollOutcome::Failed(_)
         ));
+    }
+}
+
+#[test]
+fn test_interpret_removal() {
+    assert!(interpret_removal(Some(0), "a warning").is_ok());
+    for (exit_code, error_output, reason) in [
+        (
+            Some(1),
+            "No session matching 'a'\n",
+            "No session matching 'a'",
+        ),
+        (Some(1), "", "claude rm exited with code 1"),
+        (None, "", "claude rm was terminated"),
+    ] {
+        let error = interpret_removal(exit_code, error_output).unwrap_err();
+        assert_eq!(error.to_string(), reason);
     }
 }
 

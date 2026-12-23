@@ -23,7 +23,7 @@ This is a personal fork of Zed (`AaronAmelink/zed`), periodically rebased on ups
 - File slots: `crates/file_slots/`
 - Folder editor: `crates/folder_editor/`
 - Database client: `crates/database_client/`, `crates/database_ui/`, keychain storage in `crates/zed_credentials_provider/src/database_credentials.rs`
-- Claude Code session board, notifications and background start: `crates/terminal_view/src/claude_board.rs`, `claude_sessions.rs`, `claude_session_store.rs`, `claude_launch.rs`, `claude_notifications.rs`
+- Claude Code session board, notifications and background start: `crates/terminal_view/src/claude_board.rs`, `claude_close.rs`, `claude_sessions.rs`, `claude_session_store.rs`, `claude_launch.rs`, `claude_notifications.rs`
 - One Dark Pro theme: `assets/themes/one_dark_pro/`
 - Project panel branch header: `crates/project_panel/src/project_panel.rs`
 - Bundled Linux remote server: `crates/remote/src/transport.rs`, `script/bundle-mac`, `script/bundle-windows.ps1`

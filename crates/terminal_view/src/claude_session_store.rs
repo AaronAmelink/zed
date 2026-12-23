@@ -5,9 +5,11 @@ use crate::{
     claude_code::ClaudeCodeMonitor,
     claude_notifications::Alerts,
     claude_sessions::{
-        ClaudeSession, HookLog, Host, ListedSession, Listing, merge, parse_agents_output,
+        ClaudeSession, HookLog, Host, ListedSession, Listing, clean_text, merge,
+        parse_agents_output,
     },
 };
+use anyhow::{Context as _, Result, anyhow};
 use cli::ClaudeHookInput;
 use collections::{HashMap, HashSet};
 use futures::{FutureExt as _, select_biased};
@@ -18,6 +20,7 @@ use project::Project;
 use remote::{Interactive, RemoteClient};
 use std::{
     collections::BTreeMap,
+    process::Output,
     rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +29,8 @@ use workspace::{MultiWorkspace, Workspace};
 
 const PAUSE_BETWEEN_POLLS: Duration = Duration::from_secs(3);
 const POLL_TIMEOUT: Duration = Duration::from_secs(10);
-const AGENTS_COMMAND: &str = "claude agents --json";
+/// Removing a session can include deleting its worktree.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// What a POSIX shell exits with when it can't find the command.
 const COMMAND_NOT_FOUND: i32 = 127;
 
@@ -41,7 +45,9 @@ pub(crate) fn init(cx: &mut App) {
         visible_boards: HashSet::default(),
         pollers: BTreeMap::default(),
         list_sessions: Rc::new(run_agents_command),
+        remove_session: Rc::new(run_remove_command),
         attaching: HashSet::default(),
+        removing: HashSet::default(),
         last_updated: None,
         refresh_scheduled: false,
         _monitor_subscription: cx.observe(&monitor, |this: &mut ClaudeSessionStore, _, cx| {
@@ -147,51 +153,112 @@ pub(crate) enum PollOutcome {
 
 pub(crate) type ListSessions = Rc<dyn Fn(PollTarget, Duration, &mut App) -> Task<PollOutcome>>;
 
-fn agents_command(target: &PollTarget, cx: &App) -> Result<Command, PollOutcome> {
+pub(crate) type RemoveSession = Rc<dyn Fn(PollTarget, String, &mut App) -> Task<Result<()>>>;
+
+enum CommandError {
+    NotInstalled,
+    Failed(String),
+}
+
+/// The arguments must not need quoting, because a remote shell reads them.
+fn claude_command(
+    target: &PollTarget,
+    arguments: &[&str],
+    cx: &App,
+) -> Result<Command, CommandError> {
     let Some(remote_client) = &target.remote_client else {
-        let claude = which::which("claude").map_err(|_| PollOutcome::NotInstalled)?;
+        let claude = which::which("claude").map_err(|_| CommandError::NotInstalled)?;
         let mut command = new_command(claude);
-        command.args(["agents", "--json"]);
+        command.args(arguments);
         return Ok(command);
     };
     let remote_client = remote_client.read(cx);
     let shell = remote_client
         .shell()
-        .ok_or_else(|| PollOutcome::Failed("the remote shell is unknown".into()))?;
+        .ok_or_else(|| CommandError::Failed("the remote shell is unknown".into()))?;
+    let command_line = format!("claude {}", arguments.join(" "));
     // `claude` is usually only on the path of a login or interactive shell.
     let template = remote_client
         .build_command(
             Some(shell),
-            &["-l", "-i", "-c", AGENTS_COMMAND].map(String::from),
+            &["-l", "-i", "-c", &command_line].map(String::from),
             &HashMap::default(),
             None,
             None,
             Interactive::No,
         )
-        .map_err(|error| PollOutcome::Failed(format!("{error:#}")))?;
+        .map_err(|error| CommandError::Failed(format!("{error:#}")))?;
     let mut command = new_command(template.program);
     command.args(template.args).envs(template.env);
     Ok(command)
 }
 
-fn run_agents_command(target: PollTarget, timeout: Duration, cx: &mut App) -> Task<PollOutcome> {
-    let mut command = match agents_command(&target, cx) {
+fn run_claude(
+    target: &PollTarget,
+    arguments: &[&str],
+    timeout: Duration,
+    cx: &mut App,
+) -> Task<Result<Output, CommandError>> {
+    let mut command = match claude_command(target, arguments, cx) {
         Ok(command) => command,
-        Err(outcome) => return Task::ready(outcome),
+        Err(error) => return Task::ready(Err(error)),
     };
     command.stdin(Stdio::null()).kill_on_drop(true);
     let timer = cx.background_executor().timer(timeout);
+    let subcommand = arguments.first().copied().unwrap_or_default().to_string();
     cx.background_spawn(async move {
         select_biased! {
-            output = command.output().fuse() => match output {
-                Ok(output) => interpret_output(
-                    output.status.code(),
-                    &String::from_utf8_lossy(&output.stdout),
-                ),
-                Err(error) => PollOutcome::Failed(error.to_string()),
-            },
-            _ = timer.fuse() => PollOutcome::Failed("claude agents timed out".into()),
+            output = command.output().fuse() => {
+                output.map_err(|error| CommandError::Failed(error.to_string()))
+            }
+            _ = timer.fuse() => {
+                Err(CommandError::Failed(format!("claude {subcommand} timed out")))
+            }
         }
+    })
+}
+
+fn run_agents_command(target: PollTarget, timeout: Duration, cx: &mut App) -> Task<PollOutcome> {
+    let listing = run_claude(&target, &["agents", "--json"], timeout, cx);
+    cx.background_spawn(async move {
+        match listing.await {
+            Ok(output) => interpret_output(
+                output.status.code(),
+                &String::from_utf8_lossy(&output.stdout),
+            ),
+            Err(CommandError::NotInstalled) => PollOutcome::NotInstalled,
+            Err(CommandError::Failed(reason)) => PollOutcome::Failed(reason),
+        }
+    })
+}
+
+/// `claude rm` also works on sessions that already exited, unlike
+/// `claude stop`. It refuses to delete a worktree with unsaved work.
+fn run_remove_command(target: PollTarget, attach_id: String, cx: &mut App) -> Task<Result<()>> {
+    let removal = run_claude(&target, &["rm", &attach_id], REMOVE_TIMEOUT, cx);
+    let host_name = target.name;
+    cx.background_spawn(async move {
+        match removal.await {
+            Ok(output) => interpret_removal(
+                output.status.code(),
+                &String::from_utf8_lossy(&output.stderr),
+            ),
+            Err(CommandError::NotInstalled) => {
+                Err(anyhow!("Claude Code was not found on {host_name}"))
+            }
+            Err(CommandError::Failed(reason)) => Err(anyhow!(reason)),
+        }
+    })
+}
+
+fn interpret_removal(exit_code: Option<i32>, error_output: &str) -> Result<()> {
+    if exit_code == Some(0) {
+        return Ok(());
+    }
+    Err(match (clean_text(error_output), exit_code) {
+        (Some(reason), _) => anyhow!(reason),
+        (None, Some(code)) => anyhow!("claude rm exited with code {code}"),
+        (None, None) => anyhow!("claude rm was terminated"),
     })
 }
 
@@ -222,8 +289,11 @@ pub(crate) struct ClaudeSessionStore {
     visible_boards: HashSet<EntityId>,
     pollers: BTreeMap<Host, Task<()>>,
     pub list_sessions: ListSessions,
+    pub remove_session: RemoveSession,
     /// The sessions a `claude attach` terminal is being started for.
     pub attaching: HashSet<String>,
+    /// The background sessions that are being removed.
+    removing: HashSet<(Host, String)>,
     last_updated: Option<Instant>,
     refresh_scheduled: bool,
     _monitor_subscription: Subscription,
@@ -328,6 +398,67 @@ impl ClaudeSessionStore {
     pub fn poll_now(&mut self, cx: &mut Context<Self>) {
         self.pollers.clear();
         self.start_pollers(cx);
+    }
+
+    pub fn is_removing(&self, session: &ClaudeSession) -> bool {
+        session.attach_id.as_ref().is_some_and(|attach_id| {
+            self.removing
+                .contains(&(session.host.clone(), attach_id.clone()))
+        })
+    }
+
+    /// Reads the open windows, so none may be being updated.
+    pub fn remove_background_session(
+        &mut self,
+        host: &Host,
+        attach_id: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let removed = (host.clone(), attach_id.clone());
+        if self.removing.contains(&removed) {
+            return Task::ready(Ok(()));
+        }
+        let Some(target) = open_hosts(cx).remove(host) else {
+            return Task::ready(Err(anyhow!("no open project is on its host")));
+        };
+        self.removing.insert(removed.clone());
+        cx.notify();
+        let removal = (self.remove_session.clone())(target, attach_id, cx);
+        cx.spawn(async move |store, cx| {
+            let outcome = removal.await;
+            store
+                .update(cx, |store, cx| {
+                    store.removing.remove(&removed);
+                    if outcome.is_ok() {
+                        let (host, attach_id) = &removed;
+                        store.drop_listed(host, attach_id, cx);
+                    }
+                    cx.notify();
+                })
+                .context("the session list is gone")?;
+            outcome
+        })
+    }
+
+    /// Takes a removed session off the list without waiting for the next poll.
+    fn drop_listed(&mut self, host: &Host, attach_id: &str, cx: &mut Context<Self>) {
+        if let Some(listing) = self
+            .hosts
+            .get_mut(host)
+            .and_then(|state| state.listing.as_mut())
+        {
+            let hooks = &mut self.hooks;
+            listing.sessions.retain(|session| {
+                let is_removed = session.attach_id.as_deref() == Some(attach_id);
+                if is_removed {
+                    hooks.forget(&session.session_id);
+                }
+                !is_removed
+            });
+        }
+        self.schedule_refresh(cx);
+        // A listing that was requested before the removal may still have it.
+        self.poll_now(cx);
     }
 
     fn start_pollers(&mut self, cx: &mut Context<Self>) {

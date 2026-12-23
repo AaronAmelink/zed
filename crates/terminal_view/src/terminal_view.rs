@@ -1,4 +1,5 @@
 mod claude_board;
+mod claude_close;
 pub mod claude_code;
 mod claude_jump;
 mod claude_launch;

@@ -71,7 +71,9 @@ pub(crate) fn show_terminal(view_id: EntityId, cx: &mut App) {
 }
 
 /// The workspace the user is looking at first, then all others.
-fn workspaces_by_preference(cx: &App) -> Vec<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
+pub(crate) fn workspaces_by_preference(
+    cx: &App,
+) -> Vec<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
     let active_window = cx
         .active_window()
         .and_then(|window| window.downcast::<MultiWorkspace>());
@@ -88,7 +90,7 @@ fn workspaces_by_preference(cx: &App) -> Vec<(WindowHandle<MultiWorkspace>, Enti
     workspaces
 }
 
-fn show_problem(message: &'static str, cx: &mut App) {
+pub(crate) fn show_problem(message: &'static str, cx: &mut App) {
     struct ClaudeSessionProblem;
 
     let Some((_, workspace)) = workspaces_by_preference(cx).into_iter().next() else {

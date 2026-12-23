@@ -113,11 +113,11 @@ Vim keys are in `assets/keymaps/vim.json`; other keys are in `assets/keymaps/def
 
 ### Session board and notifications
 
-- Behaviour: a tab listing sessions from `claude agents --json`, Zed terminals and hook events; desktop notification when a session waits for you. Sessions are polled only while the board is visible.
+- Behaviour: a tab listing sessions from `claude agents --json`, Zed terminals and hook events; desktop notification when a session waits for you. Sessions are polled only while the board is visible. Closing a background session runs `claude rm`, which keeps the conversation; closing one in a Zed terminal closes that terminal. Sessions in terminals outside Zed can't be closed from the board.
 - Settings: `claude_code.notify_when_waiting` (`true`).
-- Actions: `claude_code::ToggleBoard`, `claude_code::OpenSession`, `claude_code::RefreshBoard`.
-- Keys: `alt-shift-j` (Windows `shift-alt-j`); in the board `enter`, `up`, `down`, `f5`, vim `j`, `k`, `g g`, `shift-g`, `o`, `l`, `r`, `q`.
-- Files: `crates/terminal_view/src/claude_board.rs`, `claude_sessions.rs`, `claude_session_store.rs`, `claude_jump.rs`, `claude_notifications.rs`.
+- Actions: `claude_code::ToggleBoard`, `claude_code::OpenSession`, `claude_code::CloseSession`, `claude_code::RefreshBoard`.
+- Keys: `alt-shift-j` (Windows `shift-alt-j`); in the board `enter`, `up`, `down`, `f5`, `delete` (macOS also `backspace`), vim `j`, `k`, `g g`, `shift-g`, `o`, `l`, `r`, `d d`, `q`.
+- Files: `crates/terminal_view/src/claude_board.rs`, `claude_close.rs`, `claude_sessions.rs`, `claude_session_store.rs`, `claude_jump.rs`, `claude_notifications.rs`.
 
 ### Finding code
 

@@ -7,7 +7,7 @@ use crate::{
         PollOutcome,
         tests::{FakeRunner, init_store, listed},
     },
-    claude_sessions::ListedSession,
+    claude_sessions::{ListedSession, SessionKind},
     terminal_panel::TerminalPanel,
     tests::add_display_only_terminal,
 };
@@ -249,6 +249,129 @@ async fn test_opening_a_session_reveals_its_terminal(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_focused(&view, &mut cx);
+}
+
+fn row_names(board: &Entity<ClaudeBoard>, cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|_, cx| {
+        let rows = board.read(cx).rows(cx);
+        rows.into_iter().map(|row| row.name).collect()
+    })
+}
+
+fn background_listing(names: &[&str], state: ClaudeState) -> PollOutcome {
+    let PollOutcome::Listed(mut sessions) = listing(names) else {
+        unreachable!();
+    };
+    for session in &mut sessions {
+        session.kind = SessionKind::Background;
+        session.attach_id = session.name.clone();
+        session.state = state;
+    }
+    PollOutcome::Listed(sessions)
+}
+
+#[gpui::test]
+async fn test_closing_background_sessions(cx: &mut TestAppContext) {
+    let (runner, _project, workspace, window_handle) = init_board_test(cx).await;
+    let waiting = ClaudeState::NeedsAttention;
+    runner.push(background_listing(&["one", "two", "three"], waiting));
+    runner.push(background_listing(&["one", "three"], waiting));
+    let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-shift-j");
+    cx.run_until_parked();
+    let board = board(&workspace, &mut cx).expect("the board is open");
+
+    cx.simulate_keystrokes("j d d");
+    cx.run_until_parked();
+
+    assert_eq!(runner.removed(), ["two"]);
+    assert_eq!(row_names(&board, &mut cx), ["one", "three"]);
+    assert_eq!(selected_name(&board, &mut cx), "three");
+
+    *runner.removal_error.borrow_mut() = Some("unpushed commits".into());
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+
+    assert_eq!(runner.removed(), ["two", "three"]);
+    assert_eq!(row_names(&board, &mut cx), ["one", "three"]);
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).notification_ids().len(), 1));
+}
+
+#[gpui::test]
+async fn test_closing_a_working_session_asks_first(cx: &mut TestAppContext) {
+    let (runner, _project, _workspace, window_handle) = init_board_test(cx).await;
+    runner.push(background_listing(&["one"], ClaudeState::Working));
+    let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-shift-j");
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(runner.removed().is_empty());
+
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Close");
+    cx.run_until_parked();
+    assert_eq!(runner.removed(), ["one"]);
+}
+
+#[gpui::test]
+async fn test_closing_a_session_closes_its_terminal(cx: &mut TestAppContext) {
+    let (runner, project, workspace, window_handle) = init_board_test(cx).await;
+    runner.push(listing(&["Fix"]));
+    let (_pane, terminal, _view) =
+        add_display_only_terminal(&project, window_handle, false, false, cx);
+    let (_pane, _terminal, other) =
+        add_display_only_terminal(&project, window_handle, true, false, cx);
+    let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    terminal.update(&mut cx, |terminal, cx| {
+        terminal.breadcrumb_text = "\u{2733} Fix".into();
+        cx.emit(terminal::Event::TitleChanged);
+    });
+    cx.simulate_keystrokes("alt-shift-j");
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+
+    let terminals = cx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .items_of_type::<TerminalView>(cx)
+            .map(|view| view.entity_id())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(terminals, [other.entity_id()]);
+    assert!(runner.removed().is_empty());
+}
+
+#[gpui::test]
+async fn test_a_session_outside_zed_is_not_closed(cx: &mut TestAppContext) {
+    let (runner, _project, workspace, window_handle) = init_board_test(cx).await;
+    runner.push(listing(&["one", "two"]));
+    let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-shift-j");
+    cx.run_until_parked();
+    let board = board(&workspace, &mut cx).expect("the board is open");
+
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+
+    assert!(runner.removed().is_empty());
+    assert_eq!(selected_name(&board, &mut cx), "one");
+    cx.update(|_, cx| assert_eq!(workspace.read(cx).notification_ids().len(), 1));
 }
 
 #[gpui::test]

@@ -257,6 +257,10 @@ impl HookLog {
         }
     }
 
+    pub fn forget(&mut self, session_id: &str) {
+        self.sessions.remove(session_id);
+    }
+
     /// Forgets the sessions of a host that a listing no longer contains,
     /// unless they reported something after the listing was requested.
     pub fn prune_unlisted(&mut self, host: &Host, listed: &[ListedSession], requested: Instant) {

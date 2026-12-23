@@ -1,6 +1,7 @@
 //! The tab that lists all running Claude Code sessions.
 
 use crate::{
+    claude_close::{can_close, close_session},
     claude_code::ClaudeState,
     claude_jump::open_session,
     claude_launch::start_claude_code,
@@ -8,18 +9,18 @@ use crate::{
     claude_sessions::{ClaudeSession, Host, SessionKey},
 };
 use gpui::{
-    App, ClipboardItem, Context, EntityId, EventEmitter, FocusHandle, Focusable, Render,
-    ScrollHandle, SharedString, Subscription, WeakEntity, WeakFocusHandle, Window,
+    App, ClipboardItem, Context, EntityId, EventEmitter, FocusHandle, Focusable, PromptLevel,
+    Render, ScrollHandle, SharedString, Subscription, WeakEntity, WeakFocusHandle, Window,
 };
 use std::{cmp::Reverse, path::Path};
 use task::RevealStrategy;
-use ui::{SpinnerLabel, prelude::*};
+use ui::{SpinnerLabel, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Workspace,
     item::{Item, WeakItemHandle},
 };
-use zed_actions::claude_code::{OpenSession, RefreshBoard, ToggleBoard};
+use zed_actions::claude_code::{CloseSession, OpenSession, RefreshBoard, ToggleBoard};
 
 const HOOKS_HINT: &str =
     "Add Claude Code hooks to see tool calls here. The zed-custom plugin only sends edits.";
@@ -280,6 +281,47 @@ impl ClaudeBoard {
         }
     }
 
+    fn close_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.rows(cx);
+        let Some(session) = rows.get(self.selected_index(&rows)).cloned() else {
+            return;
+        };
+        if session.state != ClaudeState::Working || !can_close(&session) {
+            self.close(session, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("\"{}\" is still working. Close it?", session.name),
+            Some("Its conversation is kept."),
+            &["Close", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| this.close(session, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Selects a neighbor of the closed session, so that the selection doesn't
+    /// jump to the first row once the session is gone.
+    fn close(&mut self, session: ClaudeSession, cx: &mut Context<Self>) {
+        let rows = self.rows(cx);
+        let index = self.selected_index(&rows);
+        if can_close(&session)
+            && rows.get(index).is_some_and(|row| row.key == session.key)
+            && let Some(neighbor) = rows
+                .get(index + 1)
+                .or_else(|| rows.get(index.checked_sub(1)?))
+        {
+            self.selected = Some((neighbor.key.clone(), neighbor.terminal));
+        }
+        close_session(session, cx);
+        cx.notify();
+    }
+
     fn start_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         let start = start_claude_code(workspace.clone(), None, RevealStrategy::Always, window, cx);
@@ -348,6 +390,18 @@ impl ClaudeBoard {
         };
         let key = session.key.clone();
         let terminal = session.terminal;
+        let close_button = can_close(session).then(|| {
+            let key = key.clone();
+            IconButton::new(("close-claude-session", index), IconName::Close)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .tooltip(Tooltip::for_action_title("Close Session", &CloseSession))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.selected = Some((key.clone(), terminal));
+                    this.close_selected(window, cx);
+                }))
+        });
         h_flex()
             .id(("claude-session", index))
             .w_full()
@@ -365,6 +419,7 @@ impl ClaudeBoard {
             .child(icon)
             .child(
                 v_flex()
+                    .flex_1()
                     .min_w_0()
                     .child(Label::new(SharedString::from(session.name.clone())).truncate())
                     .child(
@@ -374,6 +429,7 @@ impl ClaudeBoard {
                             .truncate(),
                     ),
             )
+            .children(close_button)
     }
 }
 
@@ -455,12 +511,16 @@ impl Render for ClaudeBoard {
                 )
             });
             previous_state = Some(session.state);
-            let details = row_details(
-                session,
-                store.read(cx).host_name(&session.host),
-                now,
-                local_home,
-            );
+            let details = if store.read(cx).is_removing(session) {
+                "Closing".to_string()
+            } else {
+                row_details(
+                    session,
+                    store.read(cx).host_name(&session.host),
+                    now,
+                    local_home,
+                )
+            };
             list.push(v_flex().children(heading).child(self.render_row(
                 index,
                 session,
@@ -486,6 +546,9 @@ impl Render for ClaudeBoard {
                 cx.listener(|this, _: &menu::SelectLast, _, cx| this.select(|_, last| last, cx)),
             )
             .on_action(cx.listener(|this, _: &OpenSession, _, cx| this.open_selected(cx)))
+            .on_action(
+                cx.listener(|this, _: &CloseSession, window, cx| this.close_selected(window, cx)),
+            )
             .on_action(cx.listener(|_, _: &RefreshBoard, _, cx| {
                 cx.defer(|cx| {
                     ClaudeSessionStore::global(cx).update(cx, |store, cx| store.poll_now(cx))
