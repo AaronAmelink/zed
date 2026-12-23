@@ -1,0 +1,39 @@
+[package]
+name = "file_slots"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/file_slots.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+db.workspace = true
+file_icons.workspace = true
+gpui.workspace = true
+menu.workspace = true
+open_path_prompt.workspace = true
+project.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+settings.workspace = true
+ui.workspace = true
+util.workspace = true
+workspace.workspace = true
+
+[dev-dependencies]
+db = { workspace = true, features = ["test-support"] }
+editor = { workspace = true, features = ["test-support"] }
+fs = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
+project = { workspace = true, features = ["test-support"] }
+settings = { workspace = true, features = ["test-support"] }
+vim.workspace = true
+workspace = { workspace = true, features = ["test-support"] }

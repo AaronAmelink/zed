@@ -1472,4 +1472,20 @@
       "k": "menu::SelectPrevious",
     },
   },
+  {
+    "context": "FileSlotList",
+    "bindings": {
+      "j": "menu::SelectNext",
+      "k": "menu::SelectPrevious",
+      "g g": "menu::SelectFirst",
+      "shift-g": "menu::SelectLast",
+      "l": "menu::Confirm",
+      "o": "menu::Confirm",
+      "d d": "file_slots::RemoveSlot",
+      "x": "file_slots::RemoveSlot",
+      "shift-j": "file_slots::MoveSlotDown",
+      "shift-k": "file_slots::MoveSlotUp",
+      "q": "menu::Cancel",
+    },
+  },
 ]
