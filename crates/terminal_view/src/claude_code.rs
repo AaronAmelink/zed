@@ -535,10 +535,16 @@ impl ClaudeStatusSegment {
         let (view, _) = monitor.best_for(&self.workspace, cx)?;
         let (text, tone) = describe(monitor.state_of(&view, cx));
         let workspace = self.workspace.clone();
+        // The status line keeps this until it is drawn again, and then looks the
+        // terminal up anew: a strong handle would keep a closed terminal alive.
+        let view = view.downgrade();
         Some(
             StatuslineSegment::new(text, tone)
                 .tooltip("Focus the Claude Code terminal")
                 .on_click(move |window, cx| {
+                    let Some(view) = view.upgrade() else {
+                        return;
+                    };
                     workspace
                         .update(cx, |workspace, cx| {
                             reveal_terminal(workspace, &view, window, cx)
@@ -554,6 +560,7 @@ mod tests {
     use super::*;
     use crate::tests::{add_display_only_terminal, init_test_with_window};
     use gpui::{TestAppContext, VisualTestContext};
+    use workspace::SaveIntent;
 
     #[test]
     fn test_format_reference() {
@@ -708,6 +715,41 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(state(&mut cx), ClaudeState::Idle);
+    }
+
+    #[gpui::test]
+    async fn test_status_segment_does_not_keep_a_closed_terminal(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (project, workspace, window_handle) = init_test_with_window(cx).await;
+        let (pane, terminal, view) =
+            add_display_only_terminal(&project, window_handle, false, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        terminal.update(&mut cx, |terminal, _| {
+            terminal.breadcrumb_text = "\u{2733} Fix the tests".into();
+        });
+        let status = cx.update(|_, cx| {
+            let workspace = workspace.downgrade();
+            cx.new(|cx| ClaudeStatusSegment::new(workspace, cx))
+        });
+        let drawn_segment = cx.read(|cx| status.read(cx).segment(cx));
+        assert!(drawn_segment.is_some());
+
+        let view_id = view.entity_id();
+        let terminal = terminal.downgrade();
+        drop(view);
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.close_item_by_id(view_id, SaveIntent::Close, window, cx)
+            })
+        })
+        .await
+        .unwrap();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        assert!(terminal.upgrade().is_none());
+        assert!(cx.read(|cx| status.read(cx).segment(cx)).is_none());
+        drop(drawn_segment);
     }
 
     #[gpui::test]
